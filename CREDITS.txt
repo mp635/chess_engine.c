@@ -10,7 +10,10 @@ Opening data
   Lichess chess-openings database, CC0 1.0 (github.com/lichess-org/chess-openings).
 
 Graphics
-  Chess pieces: "cburnett" set by Colin M.L. Burnett, GPLv2 or later.
+  Chess pieces (SVG sources from lichess-org/lila, rendered to PNG by pieces/render.py):
+    "cburnett" by Colin M.L. Burnett, GPLv2 or later.
+    "merida" by Armando Hernandez Marroquin, GPLv2 or later.
+    "chessnut" by Alexis Luengas, Apache License 2.0.
   App icon: made for Kestrel, same licence as Kestrel.
 
 Libraries bundled in the packaged app

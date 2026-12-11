@@ -3,23 +3,30 @@
 **Kestrel** is a chess engine written from scratch in C, with a desktop app to play against it or
 analyze games — eval bar, best-move arrows, top engine lines and the Lichess opening database built in.
 
-![Kestrel analyzing the Sicilian Najdorf](screenshot.png)
+![Kestrel reviewing the Opera Game](screenshot.png)
 
 ## Features
 
 **Play and analyze**
-- **Play vs computer**: choose Kestrel's rating (**400–2200**); its thinking stays hidden while you play.
-  Use **⇅ Flip board** to play Black
-- **Analysis**: live **eval bar**, blue **best-move arrows** and the **top 3 engine lines** (click a line
-  to play it). Finished a game? Switch to Analysis to review it
-- Smooth piece animations; drag pieces or click to move
-- Shows the **opening name** of the current position (3,865 named openings)
-- Click any move in the list to jump to it, or step with ← → (↑/↓ start/end), the mouse wheel or the buttons;
-  play a different move from any earlier position to try another line
-- **Draw on the board** like on lichess: right-click drag for arrows, right-click a square for a circle
+- **Modes**: Analysis, **Play vs Kestrel** (level 400–2200, approximate; pick your colour and a clock),
+  **Two players** on one board, and **Engine match** (Kestrel vs Kestrel at two levels)
+- **Clocks** with increment (1+0 up to 30+0) — or play without one
+- **Engine panel** from the engine's real output: eval, depth/seldepth, nodes, speed, time, hash usage,
+  1–5 candidate lines (click one to play it), opening-book moves with their weights
+- **Evaluation graph** of the game — click it to jump to a move
+- **Game review**: labels every move best / good / inaccuracy / mistake / blunder from the drop in
+  expected score, lists the critical moments with the engine's preferred move
+  ([method](docs/REVIEW.md)). No made-up accuracy percentage
+- **Variations**: play a different move anywhere to start a side line; the game is kept. Right-click a move to
+  promote it, make it the main line or delete it. PGN export keeps the variations
+- Drag or click to move, legal-move hints, graphical promotion picker, optional animations that never delay play
+- Three board themes and three piece sets (Settings), coordinates on/off, flip with **F**
+- Opening name and ECO code of the current position (3,865 named openings)
+- **Draw on the board**: right-click drag for arrows, right-click a square for a circle
   (Shift = red, Ctrl/Alt = blue, Shift+Ctrl = yellow)
 - **Game history**: every game is saved automatically and can be reopened from *Games*
 - **Import / export** games as PGN or positions as FEN
+- Keyboard: ← → step, Home/End, F flip, R review, Space analysis on/off, Ctrl+N/O/S, F11 full screen, F1 help
 
 **The engine**
 - Legal move generation verified against standard perft test positions

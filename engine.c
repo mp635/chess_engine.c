@@ -466,6 +466,7 @@ enum { TT_EXACT, TT_LOWER, TT_UPPER };
 typedef struct { uint64_t key; int move; int16_t score; int8_t depth; uint8_t flag; } TTEntry;
 static TTEntry *tt;
 static size_t tt_count;
+static uint8_t tt_gen; /* search generation, kept in flag bits 2..7: only used for hashfull */
 
 static void tt_alloc(int mb) {
     size_t want = (size_t)mb * 1024 * 1024 / sizeof(TTEntry), n = 1;
@@ -483,7 +484,14 @@ static void tt_store(int depth, int score, int flag, int move, int ply) {
     if (score > MATE_BOUND) score += ply;
     else if (score < -MATE_BOUND) score -= ply;
     if (e->key == key && !move) move = e->move;
-    e->key = key; e->move = move; e->score = (int16_t)score; e->depth = (int8_t)depth; e->flag = (uint8_t)flag;
+    e->key = key; e->move = move; e->score = (int16_t)score; e->depth = (int8_t)depth; e->flag = (uint8_t)(flag | tt_gen << 2);
+}
+
+/* UCI hashfull: permille of a 1000-entry sample written by the current search */
+static int tt_hashfull(void) {
+    size_t n = tt_count < 1000 ? tt_count : 1000, used = 0;
+    for (size_t i = 0; i < n; i++) used += tt[i].key && tt[i].flag >> 2 == tt_gen;
+    return (int)(used * 1000 / n);
 }
 
 /* ---------------- search ---------------- */
@@ -583,7 +591,8 @@ static int search(int alpha, int beta, int depth, int ply, int do_null) {
             int s = e->score;
             if (s > MATE_BOUND) s -= ply;
             else if (s < -MATE_BOUND) s += ply;
-            if (e->flag == TT_EXACT || (e->flag == TT_LOWER && s >= beta) || (e->flag == TT_UPPER && s <= alpha))
+            int f = e->flag & 3;
+            if (f == TT_EXACT || (f == TT_LOWER && s >= beta) || (f == TT_UPPER && s <= alpha))
                 return s;
         }
     }
@@ -782,6 +791,7 @@ static void print_score(int s) {
 
 static void *think(void *arg) {
     (void)arg;
+    tt_gen = (uint8_t)((tt_gen + 1) & 63);
     /* Opening book first. Weaker levels leave the book earlier (Elo / 100 plies). */
     if (opt_ownbook && !go_infinite && (!opt_limit || hply < opt_elo / 100)) {
         int m = book_pick(0);
@@ -833,7 +843,8 @@ static void *think(void *arg) {
             if (quiet) continue;
             printf("info depth %d seldepth %d multipv %d ", depth, seldepth, k + 1);
             print_score(score);
-            printf(" nodes %lld nps %lld time %lld pv", (long long)nodes, (long long)(ms ? nodes * 1000 / ms : nodes), (long long)ms);
+            printf(" nodes %lld nps %lld hashfull %d time %lld pv", (long long)nodes,
+                   (long long)(ms ? nodes * 1000 / ms : nodes), tt_hashfull(), (long long)ms);
             char buf[6];
             for (int i = 0; i < pv_len[0]; i++) { move_str(pv[0][i], buf); printf(" %s", buf); }
             printf("\n");
