@@ -5,7 +5,7 @@ import sys
 
 root = os.path.abspath(os.path.join(SPECPATH, ".."))
 version = open(os.path.join(root, "VERSION")).read().strip()
-engine = os.path.join(root, "kestrel.exe" if sys.platform == "win32" else "kestrel")
+engine = os.path.join(root, "build", "engine", "kestrel-engine" + (".exe" if sys.platform == "win32" else ""))
 icon = os.path.join(root, "assets", "kestrel.ico" if sys.platform == "win32" else "kestrel-1024.png")
 
 datas = [(os.path.join(root, "pieces"), "pieces"),

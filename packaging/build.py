@@ -28,7 +28,8 @@ def run(*cmd, **kw):
 
 
 def build_engine():
-    out = os.path.join(ROOT, "kestrel.exe" if WIN else "kestrel")
+    out = os.path.join(BUILD, "engine", "kestrel-engine" + (".exe" if WIN else ""))
+    os.makedirs(os.path.dirname(out), exist_ok=True)
     cc = os.environ.get("CC") or ("gcc" if WIN else "cc")
     extra = ["-static"] if WIN else []  # no MinGW runtime DLLs to ship
     run(cc, "-O2", "-std=c11", "-D_POSIX_C_SOURCE=200809L", f'-DKESTREL_VERSION="{VERSION}"',

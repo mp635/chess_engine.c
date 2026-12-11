@@ -29,7 +29,8 @@ FROZEN = getattr(sys, "frozen", False)  # running from a PyInstaller bundle
 HERE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.realpath(__file__))
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 SELFTEST = "--selftest" in sys.argv
-ENGINE = ARGS[0] if ARGS else os.path.join(HERE, "kestrel" + (".exe" if os.name == "nt" else ""))
+# bundled as kestrel-engine: on Windows "kestrel.exe" and the app's "Kestrel.exe" are the same file name
+ENGINE = ARGS[0] if ARGS else os.path.join(HERE, ("kestrel-engine" if FROZEN else "kestrel") + (".exe" if os.name == "nt" else ""))
 try:
     with open(os.path.join(HERE, "VERSION"), encoding="utf-8") as _f:
         VERSION = _f.read().strip()
@@ -485,6 +486,11 @@ class App:
 
     # ------------------------------------------------------------------ engine output
     def poll(self):
+        t0 = time.perf_counter()
+        self._poll()
+        self.poll_ms = max(getattr(self, "poll_ms", 0), (time.perf_counter() - t0) * 1000)
+
+    def _poll(self):
         while not self.q.empty():
             who, t = self.q.get_nowait()
             if not t:
@@ -509,7 +515,7 @@ class App:
                     if self.stale:
                         self.lines, self.stale = {}, False
                     pv = t[t.index("pv") + 1:]
-                    self.lines[k] = (kind, val, pv, self.san_line(self.cur, pv))
+                    self.lines[k] = (kind, val, pv)  # SAN is built in update_panel, at most every PANEL_MS
                     self.depth = int(t[t.index("depth") + 1])
                     self.panel_dirty = True
             elif t[0] == "bestmove":
@@ -579,7 +585,7 @@ class App:
                 light, dark = ("#9a9894", "#3a3836") if self.stale else ("#e8e6e3", "#111")
                 pill.config(text=fmt_score(line[0], line[1]), bg=light if white_better else dark,
                             fg=dark if white_better else light)
-                txt.config(text=line[3], fg=MUTED if self.stale else TEXT)
+                txt.config(text=self.san_line(self.cur, line[2]), fg=MUTED if self.stale else TEXT)
             else:
                 pill.config(text="", bg=PANEL2)
                 txt.config(text="")
@@ -820,6 +826,11 @@ class App:
             self.root.after_idle(self.render)
 
     def render(self):
+        t0 = time.perf_counter()
+        self._render(t0)
+        self.render_ms = max(getattr(self, "render_ms", 0), (time.perf_counter() - t0) * 1000)
+
+    def _render(self, _t0):
         self._render_pending = False
         if self._base_key != (self.S, self.flip):
             self.build_base()
@@ -1178,6 +1189,8 @@ def selftest(app):
             gap, at = max(gaps)
             res["max_ui_gap_ms"], res["max_gap_at_s"] = round(gap * 1000), at
             res["ui_ticks"] = len(gaps)
+            res["max_render_ms"] = round(getattr(app, "render_ms", 0))
+            res["max_poll_ms"] = round(getattr(app, "poll_ms", 0))
             res["errors"] = app.errors
             ok = not app.errors and bool(app.engine_id) and app.depth >= 5 and res["openings"] > 1000 and res["book_file"] \
                 and res["max_ui_gap_ms"] < 250
