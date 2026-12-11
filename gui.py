@@ -5,11 +5,14 @@ Two modes: Analysis (eval bar, best-move arrows, top 3 lines) and Play vs comput
 rating, with the engine's thinking hidden. Move list with navigation, saved game history,
 PGN/FEN import and export, right-click arrows, animated moves.
 
-Usage: python3 gui.py [path/to/kestrel]
-Needs: python, tk, python-pillow, python-chess
+Usage: python3 gui.py [path/to/kestrel] [--selftest]
+Needs: python, tk, python-pillow, python-chess (the packaged app bundles all of these)
 """
 import datetime
 import io
+import json
+import logging
+import logging.handlers
 import math
 import os
 import queue
@@ -18,27 +21,110 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 from tkinter import filedialog, messagebox
+
+APP = "Kestrel"
+FROZEN = getattr(sys, "frozen", False)  # running from a PyInstaller bundle
+HERE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.realpath(__file__))
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+SELFTEST = "--selftest" in sys.argv
+ENGINE = ARGS[0] if ARGS else os.path.join(HERE, "kestrel" + (".exe" if os.name == "nt" else ""))
+try:
+    with open(os.path.join(HERE, "VERSION"), encoding="utf-8") as _f:
+        VERSION = _f.read().strip()
+except OSError:
+    VERSION = "dev"
+
+
+def _dirs():
+    """(config, data, logs) in each OS's usual place."""
+    home = os.path.expanduser("~")
+    if sys.platform == "win32":
+        roaming = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+        local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+        return os.path.join(roaming, APP), os.path.join(roaming, APP), os.path.join(local, APP, "Logs")
+    if sys.platform == "darwin":
+        sup = os.path.join(home, "Library", "Application Support", APP)
+        return sup, sup, os.path.join(home, "Library", "Logs", APP)
+    xdg = lambda var, d: os.path.join(os.environ.get(var) or os.path.join(home, d), "kestrel")
+    return xdg("XDG_CONFIG_HOME", ".config"), xdg("XDG_DATA_HOME", ".local/share"), xdg("XDG_STATE_HOME", ".local/state")
+
+
+CONFIG, DATA, LOGS = _dirs()
+GAMES = os.path.join(DATA, "games")
+SETTINGS = os.path.join(CONFIG, "settings.json")
+DEFAULTS = {"elo": 1200, "flip": False, "mode": "analysis", "geometry": "1080x700", "appimage_asked": False}
+log = logging.getLogger(APP)
+
+
+def setup_logging():
+    try:
+        os.makedirs(LOGS, exist_ok=True)
+        h = logging.handlers.RotatingFileHandler(os.path.join(LOGS, "kestrel.log"), maxBytes=1 << 20,
+                                                 backupCount=2, encoding="utf-8")
+    except OSError:
+        h = logging.NullHandler()  # a read-only home must not stop the app
+    h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(h)
+    log.setLevel(logging.INFO)
+    log.info("start %s %s python %s on %s, frozen=%s", APP, VERSION, sys.version.split()[0], sys.platform, FROZEN)
+
+
+def fatal(msg):
+    """No terminal when started from a launcher, so errors go to a dialog and the log."""
+    log.error(msg)
+    if not SELFTEST:
+        try:
+            r = tk.Tk()
+            r.withdraw()
+            messagebox.showerror(APP, msg + f"\n\nLog files: {LOGS}")
+            r.destroy()
+        except tk.TclError:
+            pass
+    sys.exit(msg)
+
+
+def load_settings():
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as err:
+        log.warning("settings unreadable (%s), using defaults", err)
+        try:
+            os.replace(SETTINGS, SETTINGS + ".bad")
+        except OSError:
+            pass
+        data = {}
+    out = dict(DEFAULTS)
+    out.update({k: v for k, v in data.items() if k in DEFAULTS and type(v) is type(DEFAULTS[k])})
+    save_settings(out)  # first launch creates the file
+    return out
+
+
+def save_settings(data):
+    try:
+        os.makedirs(CONFIG, exist_ok=True)
+        with open(SETTINGS + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(SETTINGS + ".tmp", SETTINGS)
+    except OSError as err:
+        log.warning("could not save settings: %s", err)
+
+
+setup_logging()
 
 try:
     import chess
     import chess.pgn
     from PIL import Image, ImageDraw, ImageFont, ImageTk
-except ImportError as err:  # launched from the app menu there is no terminal, so show a dialog
-    msg = (f"Missing Python library: {err.name}\n\nOn Arch Linux run:\n  sudo pacman -S python-pillow\n"
-           "  pip install --user --break-system-packages chess")
-    try:
-        _r = tk.Tk()
-        _r.withdraw()
-        messagebox.showerror("Kestrel", msg)
-    except tk.TclError:
-        pass
-    sys.exit(msg)
-
-HERE = os.path.dirname(os.path.realpath(__file__))
-ENGINE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "kestrel")
-DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "kestrel")
-GAMES = os.path.join(DATA, "games")
+except ImportError as err:  # only when run from source: the packaged app bundles these
+    fatal(f"Missing Python library: {err.name}\n\nOn Arch Linux run:\n  sudo pacman -S python-pillow\n"
+          "  pip install --user --break-system-packages chess")
 
 # lichess-like dark theme
 BG, PANEL, PANEL2 = "#161512", "#262421", "#302e2c"
@@ -50,8 +136,10 @@ ENGINE_ARROWS = [(0, 48, 136, 170, 0.16), (0, 48, 136, 100, 0.10), (0, 48, 136, 
 SS = 2            # supersampling for smooth arrows and circles
 ANIM_MS = 200     # piece slide duration
 PANEL_MS = 120    # engine lines refresh at most this often
-FONT = ("DejaVu Sans", 10)
-MONO = ("DejaVu Sans Mono", 10)
+SANS, MONOF = {"win32": ("Segoe UI", "Consolas"), "darwin": ("Helvetica Neue", "Menlo")}.get(
+    sys.platform, ("DejaVu Sans", "DejaVu Sans Mono"))
+FONT = (SANS, 10)
+MONO = (MONOF, 10)
 
 
 def win_percent(kind, val):
@@ -95,14 +183,17 @@ def load_openings():
 
 class Engine:
     def __init__(self, name, q, *options):
-        self.p = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        self.p = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  text=True, bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.sent = self.done = 0  # searches started / finished, to ignore output from stale searches
         threading.Thread(target=self._read, args=(name, q), daemon=True).start()
-        self.send("uci", *options)
+        book = os.path.join(HERE, "book", "book.bin")
+        self.send("uci", f"setoption name BookFile value {book}", *options)
 
     def _read(self, name, q):
         for line in self.p.stdout:
             q.put((name, line.split()))
+        q.put((name, ["__exit__"]))  # the engine process ended
 
     def send(self, *cmds):
         try:
@@ -123,11 +214,19 @@ class Engine:
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("Kestrel")
+        root.title(APP)
         root.configure(bg=BG)
-        root.geometry("1080x700")
+        self.cfg = load_settings()
+        try:
+            root.geometry(self.cfg["geometry"])
+        except tk.TclError:
+            root.geometry(DEFAULTS["geometry"])
+        root.report_callback_exception = self.on_error
+        self.engine_id = ""
         root.minsize(760, 480)
         self.q = queue.Queue()
+        self.closing = False
+        self.errors = []
         self.ana = Engine("ana", self.q, "setoption name MultiPV value 3")
         self.opp = Engine("opp", self.q, "setoption name UCI_LimitStrength value true")
         self.openings = load_openings()
@@ -137,16 +236,16 @@ class App:
                 sym = p if c == "w" else p.lower()
                 self.piece_src[sym] = Image.open(os.path.join(HERE, "pieces", f"{c}{p}.png")).convert("RGBA")
         try:
-            self.icon = ImageTk.PhotoImage(self.piece_src["N"].resize((64, 64), Image.LANCZOS))
-            root.iconphoto(True, self.icon)
+            self.icons = [tk.PhotoImage(file=os.path.join(HERE, "assets", f"kestrel-{n}.png")) for n in (256, 64, 32)]
+            root.iconphoto(True, *self.icons)
         except tk.TclError:
-            pass
+            log.warning("app icon missing")
 
         self.start = chess.Board()
         self.moves, self.ply = [], 0
         self.cur = chess.Board()
-        self.mode = "analysis"
-        self.flip, self.sel, self.drag = False, None, None
+        self.mode = self.cfg["mode"] if self.cfg["mode"] in ("analysis", "play") else "analysis"
+        self.flip, self.sel, self.drag = self.cfg["flip"], None, None
         self.shapes = {}  # right-click drawings: (from, to) -> brush; from == to is a circle
         self.rc_from = None
         self.lines, self.stale, self.depth = {}, False, 0
@@ -207,7 +306,7 @@ class App:
         self.ana_card = tk.Frame(side, bg=PANEL)
         head = tk.Frame(self.ana_card, bg=PANEL)
         head.pack(fill="x", padx=12, pady=(4, 4))
-        self.eval_lbl = tk.Label(head, text="", bg=PANEL, fg=BRIGHT, font=("DejaVu Sans", 20, "bold"))
+        self.eval_lbl = tk.Label(head, text="", bg=PANEL, fg=BRIGHT, font=(SANS, 20, "bold"))
         self.eval_lbl.pack(side="left")
         self.depth_lbl = tk.Label(head, text="", bg=PANEL, fg=MUTED, font=FONT, justify="left")
         self.depth_lbl.pack(side="left", padx=10)
@@ -219,7 +318,7 @@ class App:
         for k in range(3):
             row = tk.Frame(self.ana_card, bg=PANEL2)
             row.pack(fill="x", padx=12, pady=1)
-            pill = tk.Label(row, text="", width=6, font=("DejaVu Sans Mono", 10, "bold"), bg=PANEL2, fg=BRIGHT)
+            pill = tk.Label(row, text="", width=6, font=(MONOF, 10, "bold"), bg=PANEL2, fg=BRIGHT)
             pill.pack(side="left")
             txt = tk.Label(row, text="", anchor="w", bg=PANEL2, fg=TEXT, font=FONT, cursor="hand2")
             txt.pack(side="left", fill="x", expand=True, padx=(6, 0))
@@ -230,14 +329,14 @@ class App:
         self.play_card = tk.Frame(side, bg=PANEL)
         row = tk.Frame(self.play_card, bg=PANEL)
         row.pack(fill="x", padx=12, pady=(4, 4))
-        tk.Label(row, text="Kestrel", bg=PANEL, fg=BRIGHT, font=("DejaVu Sans", 16, "bold")).pack(side="left")
-        self.elo = tk.IntVar(value=1200)
+        tk.Label(row, text="Kestrel", bg=PANEL, fg=BRIGHT, font=(SANS, 16, "bold")).pack(side="left")
+        self.elo = tk.IntVar(value=max(400, min(2200, self.cfg["elo"])))
 
         def step(d):
             self.elo.set(max(400, min(2200, self.elo.get() + d)))
 
         self.button(row, "+", lambda: step(100)).pack(side="right")
-        tk.Label(row, textvariable=self.elo, width=5, bg=PANEL, fg=BRIGHT, font=("DejaVu Sans", 13, "bold")
+        tk.Label(row, textvariable=self.elo, width=5, bg=PANEL, fg=BRIGHT, font=(SANS, 13, "bold")
                  ).pack(side="right")
         self.button(row, "−", lambda: step(-100)).pack(side="right")
         tk.Label(self.play_card, text="Rating — the engine's thinking stays hidden while you play.", bg=PANEL,
@@ -250,16 +349,18 @@ class App:
         # bottom controls are packed first (side=bottom) so the move list takes the remaining height
         actions = tk.Frame(side, bg=PANEL)
         actions.pack(side="bottom", fill="x", padx=12, pady=(6, 12))
-        self.button(actions, "New game", self.new_game).pack(side="left", expand=True, fill="x", padx=1)
-        self.button(actions, "Import", self.import_dialog).pack(side="left", expand=True, fill="x", padx=1)
-        self.export_btn = self.button(actions, "Export", self.export_menu)
+        self.button(actions, "New game", self.new_game, padx=4).pack(side="left", expand=True, fill="x", padx=1)
+        self.button(actions, "Import", self.import_dialog, padx=4).pack(side="left", expand=True, fill="x", padx=1)
+        self.export_btn = self.button(actions, "Export", self.export_menu, padx=4)
         self.export_btn.pack(side="left", expand=True, fill="x", padx=1)
-        self.button(actions, "Games", self.history_dialog).pack(side="left", expand=True, fill="x", padx=1)
+        self.button(actions, "Games", self.history_dialog, padx=4).pack(side="left", expand=True, fill="x", padx=1)
+        self.button(actions, "About", self.about_dialog, padx=4).pack(side="left", expand=True, fill="x", padx=1)
+        r.bind("<F1>", lambda e: self.about_dialog())
 
-        self.flip_btn = self.button(side, "", self.toggle_flip, font=("DejaVu Sans", 11))
+        self.flip_btn = self.button(side, "", self.toggle_flip, font=(SANS, 11))
         self.flip_btn.pack(side="bottom", fill="x", padx=13, pady=(2, 0))
 
-        self.status = tk.Label(side, text="", bg=PANEL, fg=BRIGHT, font=("DejaVu Sans", 11, "bold"), anchor="w")
+        self.status = tk.Label(side, text="", bg=PANEL, fg=BRIGHT, font=(SANS, 11, "bold"), anchor="w")
         self.status.pack(side="bottom", fill="x", padx=12, pady=(6, 4))
 
         nav = tk.Frame(side, bg=PANEL)
@@ -268,7 +369,7 @@ class App:
                           ("▶", lambda: self.go_to(self.ply + 1)), ("⏭", lambda: self.go_to(len(self.moves)))):
             self.button(nav, text, cmd).pack(side="left", expand=True, fill="x", padx=1)
 
-        self.movelist = tk.Text(side, bg=PANEL, fg=TEXT, font=("DejaVu Sans", 11), bd=0, highlightthickness=0,
+        self.movelist = tk.Text(side, bg=PANEL, fg=TEXT, font=(SANS, 11), bd=0, highlightthickness=0,
                                 cursor="arrow", wrap="none", tabs=(44, 150), padx=12, pady=6, height=6)
         self.movelist.pack(fill="both", expand=True)
         self.movelist.tag_config("num", foreground=MUTED)
@@ -388,6 +489,15 @@ class App:
             who, t = self.q.get_nowait()
             if not t:
                 continue
+            if t[0] == "__exit__":
+                if not self.closing:
+                    self.closing = True
+                    log.error("engine '%s' stopped unexpectedly (exit code %s)", who, getattr(self, who).p.poll())
+                    messagebox.showerror(APP, "The chess engine stopped unexpectedly.\n\n"
+                                         f"Please restart {APP}. Log files: {LOGS}")
+                continue
+            if t[:2] == ["id", "name"]:
+                self.engine_id = " ".join(t[2:])
             if who == "ana":
                 if t[0] == "bestmove":
                     self.ana.done += 1
@@ -790,7 +900,7 @@ class App:
         if len(options) == 1:
             self.play(options[0], animate)
             return True
-        menu = tk.Menu(self.root, tearoff=0, bg=PANEL2, fg=BRIGHT, font=("DejaVu Sans", 12))
+        menu = tk.Menu(self.root, tearoff=0, bg=PANEL2, fg=BRIGHT, font=(SANS, 12))
         for piece, name in ((chess.QUEEN, "♛ Queen"), (chess.KNIGHT, "♞ Knight"), (chess.ROOK, "♜ Rook"),
                             (chess.BISHOP, "♝ Bishop")):
             menu.add_command(label=name, command=lambda pc=piece: self.play(chess.Move(frm, to, promotion=pc), False))
@@ -971,20 +1081,132 @@ class App:
         for text, cmd in (("Open", open_game), ("Delete", delete), ("Close", top.destroy)):
             self.button(row, text, cmd, padx=12).pack(side="left", padx=(0, 4))
 
+    def on_error(self, exc, val, tb):
+        log.error("unhandled error\n%s", "".join(traceback.format_exception(exc, val, tb)))
+        self.errors.append(f"{exc.__name__}: {val}")
+        if SELFTEST:
+            return
+        messagebox.showerror(APP, f"Something went wrong: {val}\n\nDetails were written to the log in {LOGS}")
+
+    def about_dialog(self):
+        top = self.dialog(f"About {APP}", 540, 560)
+        try:
+            self._about_icon = tk.PhotoImage(file=os.path.join(HERE, "assets", "kestrel-64.png"))
+            tk.Label(top, image=self._about_icon, bg=PANEL).pack(pady=(18, 4))
+        except tk.TclError:
+            pass
+        tk.Label(top, text=APP, bg=PANEL, fg=BRIGHT, font=(SANS, 18, "bold")).pack()
+        tk.Label(top, text=f"Version {VERSION}   ·   Engine: {self.engine_id or 'not running'}", bg=PANEL, fg=TEXT,
+                 font=FONT).pack(pady=(2, 10))
+        txt = tk.Text(top, bg=PANEL2, fg=TEXT, font=FONT, bd=0, highlightthickness=0, wrap="word", padx=12, pady=10,
+                      height=12)
+        txt.pack(fill="both", expand=True, padx=12)
+        try:
+            with open(os.path.join(HERE, "CREDITS.txt"), encoding="utf-8") as f:
+                txt.insert("1.0", f.read())
+        except OSError:
+            txt.insert("1.0", "Credits file missing.")
+        txt.insert("end", f"\nYour settings: {SETTINGS}\nSaved games: {GAMES}\nLog files: {LOGS}\n")
+        txt.config(state="disabled")
+        self.button(top, "Close", top.destroy, padx=16).pack(pady=12)
+
     def quit(self):
+        self.closing = True
+        self.cfg.update(elo=self.elo.get(), flip=self.flip, mode=self.mode, geometry=self.root.geometry())
+        save_settings(self.cfg)
         for e in (self.ana, self.opp):
             e.send("quit")
+        log.info("exit")
         self.root.destroy()
 
 
-if __name__ == "__main__":
+def appimage_menu_entry(app):
+    """An AppImage is a single file with no installer: offer once to add it to the app menu (so launchers
+    such as rofi, wofi or fuzzel find it), and keep the entry pointing at the file if it was moved."""
+    img = os.environ.get("APPIMAGE")
+    if not img or not sys.platform.startswith("linux"):
+        return
+    share = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    desktop = os.path.join(share, "applications", "kestrel.desktop")
+    try:
+        if os.path.exists(desktop):
+            with open(desktop, encoding="utf-8") as f:
+                if "X-Kestrel-AppImage=true" not in f.read():
+                    return  # installed another way (package or make install): leave it alone
+        elif app.cfg["appimage_asked"]:
+            return
+        else:
+            app.cfg["appimage_asked"] = True
+            save_settings(app.cfg)
+            if not messagebox.askyesno(APP, f"Add {APP} to your applications menu?\n\nYou can then start it by "
+                                       "searching for its name. To remove it later, delete the AppImage file.",
+                                       parent=app.root):
+                return
+        icon = os.path.join(share, "icons", "hicolor", "256x256", "apps", "kestrel.png")
+        os.makedirs(os.path.dirname(icon), exist_ok=True)
+        os.makedirs(os.path.dirname(desktop), exist_ok=True)
+        with open(os.path.join(HERE, "assets", "kestrel-256.png"), "rb") as src, open(icon, "wb") as dst:
+            dst.write(src.read())
+        exe = img.replace("\\", "\\\\").replace('"', '\\"')
+        with open(desktop, "w", encoding="utf-8") as f:
+            f.write(f"[Desktop Entry]\nType=Application\nName={APP}\nGenericName=Chess\n"
+                    f"Comment=Play and analyse chess against the Kestrel engine\nExec=\"{exe}\"\nTryExec={img}\n"
+                    "Icon=kestrel\nTerminal=false\nCategories=Game;BoardGame;\nKeywords=chess;board;engine;\n"
+                    "StartupWMClass=Kestrel\nX-Kestrel-AppImage=true\n")
+        log.info("app menu entry written for %s", img)
+    except OSError as err:
+        log.warning("could not add app menu entry: %s", err)
+
+
+def selftest(app):
+    """--selftest: checks the bundle works end to end, writes the result to the log dir, exits 0 or 1."""
+    res, t0, gaps, last = {}, time.monotonic(), [], [time.monotonic()]
+    app.set_mode("analysis")
+
+    def tick():  # the UI loop must keep ticking while the engine searches
+        now = time.monotonic()
+        gaps.append(now - last[0])
+        last[0] = now
+        if now - t0 < 6:
+            app.root.after(10, tick)
+        else:
+            res["engine_id"] = app.engine_id
+            res["analysis_depth"] = app.depth
+            res["openings"] = len(app.openings)
+            res["book_file"] = os.path.exists(os.path.join(HERE, "book", "book.bin"))
+            res["max_ui_gap_ms"] = round(max(gaps) * 1000)
+            res["errors"] = app.errors
+            ok = not app.errors and bool(app.engine_id) and app.depth >= 5 and res["openings"] > 1000 and res["book_file"] \
+                and res["max_ui_gap_ms"] < 250
+            res["result"] = "PASS" if ok else "FAIL"
+            os.makedirs(LOGS, exist_ok=True)
+            with open(os.path.join(LOGS, "selftest.json"), "w", encoding="utf-8") as f:
+                json.dump(res, f, indent=2)
+            log.info("selftest %s", res)
+            if sys.stdout:  # None in a windowed Windows build
+                print(json.dumps(res), flush=True)
+            app.quit()
+            os._exit(0 if ok else 1)
+
+    app.root.after(10, tick)
+
+
+def main():
     if not os.path.exists(ENGINE):
-        msg = f"Engine not found at {ENGINE}.\nBuild it first with: make"
-        try:
-            _r = tk.Tk()
-            _r.withdraw()
-            messagebox.showerror("Kestrel", msg)
-        except tk.TclError:
-            pass
-        sys.exit(msg)
-    App(tk.Tk()).root.mainloop()
+        fatal(f"The chess engine is missing ({ENGINE}).\nPlease reinstall {APP}." if FROZEN
+              else f"Engine not found at {ENGINE}.\nBuild it first with: make")
+    try:
+        root = tk.Tk(className=APP)  # window class: lets launchers and docks match the window to the app icon
+        app = App(root)
+    except Exception as err:  # e.g. missing piece images
+        log.exception("startup failed")
+        fatal(f"{APP} could not start: {err}")
+    if SELFTEST:
+        selftest(app)
+    else:
+        root.after(800, appimage_menu_entry, app)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

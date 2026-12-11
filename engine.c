@@ -23,7 +23,10 @@
 
 #include "polyglot_keys.h"
 
-#define ENGINE_NAME "Kestrel 1.0"
+#ifndef KESTREL_VERSION
+#define KESTREL_VERSION "dev"
+#endif
+#define ENGINE_NAME "Kestrel " KESTREL_VERSION
 #define ENGINE_AUTHOR "Kestrel authors"
 
 enum { EMPTY, PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING };
@@ -701,7 +704,11 @@ static void book_load(void) {
     book_tried = 1;
     if (opt_bookfile[0]) snprintf(path, sizeof path, "%s", opt_bookfile);
     else {
+#ifdef __linux__
         ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+#else
+        ssize_t n = 0; /* elsewhere the GUI passes BookFile */
+#endif
         if (n <= 0) return;
         exe[n] = 0;
         char *slash = strrchr(exe, '/');

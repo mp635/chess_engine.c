@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b2926"/><stop offset="1" stop-color="#161512"/>
+    </linearGradient>
+    <linearGradient id="bird" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f29a4a"/><stop offset="1" stop-color="#c8501f"/>
+    </linearGradient>
+    <clipPath id="sq"><rect x="24" y="24" width="464" height="464" rx="104"/></clipPath>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="104" fill="url(#bg)"/>
+  <g clip-path="url(#sq)" fill="#ffffff" opacity="0.045">
+    <rect x="24" y="24" width="116" height="116"/><rect x="256" y="24" width="116" height="116"/>
+    <rect x="140" y="140" width="116" height="116"/><rect x="372" y="140" width="116" height="116"/>
+    <rect x="24" y="256" width="116" height="116"/><rect x="256" y="256" width="116" height="116"/>
+    <rect x="140" y="372" width="116" height="116"/><rect x="372" y="372" width="116" height="116"/>
+  </g>
+  <!-- knight-shaped kestrel head: crown, hooked beak, neck, plinth -->
+  <path fill="url(#bird)" d="
+    M 300 92
+    C 368 100 404 160 400 236
+    C 396 300 372 340 364 396
+    L 168 396
+    C 172 352 200 316 236 292
+    C 206 290 186 300 168 314
+    C 146 330 116 322 112 296
+    C 108 272 128 254 150 240
+    L 196 206
+    C 176 204 160 196 152 184
+    C 196 150 236 112 300 92 Z"/>
+  <!-- malar stripe: the kestrel's dark tear mark below the eye -->
+  <path fill="#2b2926" d="M 222 196 C 240 196 246 206 244 222 C 240 248 230 272 218 288 C 214 262 208 236 210 214 C 210 204 214 198 222 196 Z"/>
+  <!-- eye -->
+  <circle cx="232" cy="178" r="20" fill="#161512"/>
+  <circle cx="238" cy="172" r="6" fill="#ffffff"/>
+  <!-- base -->
+  <rect x="140" y="396" width="252" height="40" rx="14" fill="#e8e6e3"/>
+</svg>

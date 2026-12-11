@@ -1,0 +1,20 @@
+Kestrel is free software under the GNU General Public License v3 or later (see LICENSE).
+Source code: https://github.com/mp635/chess_engine.c
+
+Engine
+  Kestrel chess engine, written in C.
+  Piece-square tables: PeSTO by Ronald Friederich (chessprogramming.org).
+  Opening book keys: the standard Polyglot random array.
+
+Opening data
+  Lichess chess-openings database, CC0 1.0 (github.com/lichess-org/chess-openings).
+
+Graphics
+  Chess pieces: "cburnett" set by Colin M.L. Burnett, GPLv2 or later.
+  App icon: made for Kestrel, same licence as Kestrel.
+
+Libraries bundled in the packaged app
+  Python, Python Software Foundation License.
+  Tcl/Tk, BSD-style licence.
+  python-chess by Niklas Fiekas, GPLv3 or later.
+  Pillow, MIT-CMU (HPND) licence.

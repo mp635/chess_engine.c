@@ -1,0 +1,27 @@
+# Arch package built from the standalone Linux release (bundled Python; no AUR dependencies).
+# Install a release package:  sudo pacman -U kestrel-chess-<version>-1-x86_64.pkg.tar.zst
+# Build it yourself: put Kestrel-<version>-linux-x86_64.tar.gz next to this file (or let makepkg
+# download it from the GitHub release), then run makepkg -si.
+pkgname=kestrel-chess
+pkgver=1.1.0
+pkgrel=1
+pkgdesc="Kestrel chess engine with a graphical interface (standalone build)"
+arch=('x86_64')
+url="https://github.com/mp635/chess_engine.c"
+license=('GPL-3.0-or-later')
+depends=('glibc' 'libx11' 'libxft' 'fontconfig')
+options=('!strip' '!debug')  # stripping breaks the bundled Python
+source=("https://github.com/mp635/chess_engine.c/releases/download/v${pkgver}/Kestrel-${pkgver}-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+    cd "Kestrel-${pkgver}-linux-x86_64"
+    install -d "$pkgdir/opt/kestrel" "$pkgdir/usr/bin"
+    cp -a app/. "$pkgdir/opt/kestrel/"
+    ln -s /opt/kestrel/Kestrel "$pkgdir/usr/bin/kestrel-chess"
+    install -Dm644 kestrel.desktop "$pkgdir/usr/share/applications/kestrel.desktop"
+    for n in 32 48 64 128 256 512; do
+        install -Dm644 "icons/kestrel-$n.png" "$pkgdir/usr/share/icons/hicolor/${n}x${n}/apps/kestrel.png"
+    done
+    install -Dm644 icons/kestrel.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/kestrel.svg"
+}
