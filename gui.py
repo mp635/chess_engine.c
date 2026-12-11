@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Kestrel GUI: play or analyze with an eval bar, a best-move arrow and the top 3 lines.
+"""Kestrel — chess GUI for the Kestrel engine.
 
-Python standard library only (tkinter). Usage: python3 gui.py [path/to/kestrel]
+Play against the engine at a chosen Elo or analyze: eval bar, best-move arrows, top 3 lines,
+move list with navigation, saved game history, PGN/FEN import and export, right-click arrows.
+
+Usage: python3 gui.py [path/to/kestrel]
+Needs: python, tk, python-chess, python-pillow  (Arch: sudo pacman -S python tk python-chess python-pillow)
 """
+import datetime
+import io
 import math
 import os
 import queue
@@ -10,38 +16,76 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+from tkinter import filedialog, messagebox
 
-ENGINE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "kestrel")
-SQ = 72
-LIGHT, DARK, SEL = "#f0d9b5", "#b58863", "#f6f669"
-GLYPH = {"k": "♚", "q": "♛", "r": "♜", "b": "♝", "n": "♞", "p": "♟"}
-OUTLINE = {"k": "♔", "q": "♕", "r": "♖", "b": "♗", "n": "♘", "p": "♙"}
-MODES = ["Analyze", "Play as White", "Play as Black"]
+try:
+    import chess
+    import chess.pgn
+    from PIL import Image, ImageDraw, ImageFont, ImageTk
+except ImportError as err:  # launched from the app menu there is no terminal, so show a dialog
+    msg = f"Missing Python library: {err.name}\n\nOn Arch Linux run:\n  sudo pacman -S python-chess python-pillow"
+    try:
+        _r = tk.Tk()
+        _r.withdraw()
+        messagebox.showerror("Kestrel", msg)
+    except tk.TclError:
+        pass
+    sys.exit(msg)
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ENGINE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "kestrel")
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "kestrel")
+GAMES = os.path.join(DATA, "games")
+
+# lichess-like dark theme
+BG, PANEL, PANEL2 = "#161512", "#262421", "#302e2c"
+TEXT, BRIGHT, MUTED, ACCENT = "#bababa", "#e8e6e3", "#7a7775", "#3692e7"
+LIGHT_SQ, DARK_SQ = (240, 217, 181), (181, 136, 99)
+BRUSHES = {"green": (21, 120, 27, 204), "red": (136, 32, 32, 204), "blue": (0, 48, 136, 204),
+           "yellow": (230, 143, 0, 204)}
+ENGINE_ARROWS = [(0, 48, 136, 170, 0.16), (0, 48, 136, 100, 0.10), (0, 48, 136, 70, 0.08)]  # rgba, width
+SS = 3  # supersampling for smooth arrows and circles
+FONT = ("DejaVu Sans", 10)
+MONO = ("DejaVu Sans Mono", 10)
 
 
-def start_board():
-    b = {}
-    for i, row in enumerate("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR".split("/")):
-        f = 0
-        for ch in row:
-            if ch.isdigit():
-                f += int(ch)
-            else:
-                b["abcdefgh"[f] + str(8 - i)] = ch
-                f += 1
-    return b
+def win_percent(kind, val):
+    """White's winning chances 0..100, the formula lichess uses for its eval bar."""
+    if kind == "mate":
+        return 100.0 if val > 0 else 0.0
+    return 50 + 50 * (2 / (1 + math.exp(-0.00368208 * val)) - 1)
 
 
-def apply_move(b, m):
-    """Apply a legal UCI move (the engine has already checked legality)."""
-    fr, to, promo = m[:2], m[2:4], m[4:]
-    p = b.pop(fr)
-    if p in "Kk" and abs(ord(fr[0]) - ord(to[0])) == 2:  # castling: move the rook too
-        rf, rt = ("h", "f") if to[0] == "g" else ("a", "d")
-        b[rt + fr[1]] = b.pop(rf + fr[1])
-    if p in "Pp" and fr[0] != to[0] and to not in b:  # en passant
-        b.pop(to[0] + fr[1], None)
-    b[to] = (promo.upper() if p == "P" else promo) if promo else p
+def fmt_score(kind, val):
+    if kind == "mate":
+        return f"#{val}" if val > 0 else f"-#{-val}"
+    return f"{val / 100:+.1f}"
+
+
+def load_font(size):
+    for name in ("DejaVuSans-Bold.ttf", "DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            pass
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def load_openings():
+    """EPD -> 'ECO Name' from the Lichess opening database (see book/README.md)."""
+    names = {}
+    path = os.path.join(HERE, "book", "openings.tsv")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                cols = line.rstrip("\n").split("\t")
+                if len(cols) >= 5:
+                    names[cols[4]] = f"{cols[0]} {cols[1]}"
+    return names
 
 
 class Engine:
@@ -56,15 +100,16 @@ class Engine:
             q.put((name, line.split()))
 
     def send(self, *cmds):
-        self.p.stdin.write("".join(c + "\n" for c in cmds))
-        self.p.stdin.flush()
+        try:
+            self.p.stdin.write("".join(c + "\n" for c in cmds))
+            self.p.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
 
-    def position(self, moves):
-        self.send("stop", "position startpos" + (" moves " + " ".join(moves) if moves else ""))
-
-    def go(self, cmd):
+    def go(self, root, moves, cmd, *before):
         self.sent += 1
-        self.send(cmd)
+        pos = f"position fen {root.fen()}" + (" moves " + " ".join(m.uci() for m in moves) if moves else "")
+        self.send("stop", *before, pos, cmd)
 
     def current(self):
         return self.done == self.sent - 1
@@ -74,90 +119,222 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("Kestrel")
+        root.configure(bg=BG)
+        root.geometry("1080x700")
+        root.minsize(760, 480)
         self.q = queue.Queue()
         self.ana = Engine("ana", self.q, "setoption name MultiPV value 3")
         self.opp = Engine("opp", self.q, "setoption name UCI_LimitStrength value true")
-        self.moves, self.board, self.sel = [], start_board(), None
-        self.legal, self.legal_known, self.in_check, self.lines, self.depth = set(), False, False, {}, 0
+        self.openings = load_openings()
+        self.piece_src = {}
+        for c in "wb":
+            for p in "KQRBNP":
+                sym = p if c == "w" else p.lower()
+                self.piece_src[sym] = Image.open(os.path.join(HERE, "pieces", f"{c}{p}.png")).convert("RGBA")
+        try:
+            self.icon = ImageTk.PhotoImage(self.piece_src["N"].resize((64, 64), Image.LANCZOS))
+            root.iconphoto(True, self.icon)
+        except tk.TclError:
+            pass
 
-        self.bar = tk.Canvas(root, width=24, height=8 * SQ, highlightthickness=1, highlightbackground="#555")
-        self.bar.grid(row=0, column=0, padx=(8, 4), pady=8)
-        self.cv = tk.Canvas(root, width=8 * SQ, height=8 * SQ, highlightthickness=0)
-        self.cv.grid(row=0, column=1, pady=8)
-        self.cv.bind("<Button-1>", self.click)
-
-        side = tk.Frame(root)
-        side.grid(row=0, column=2, sticky="n", padx=8, pady=8)
-        self.mode = tk.StringVar(value=MODES[0])
-        tk.OptionMenu(side, self.mode, *MODES, command=lambda _: self.new_game()).pack(fill="x")
-        tk.Label(side, text="Engine Elo (when playing)").pack(anchor="w", pady=(10, 0))
-        self.elo = tk.Scale(side, from_=400, to=2200, resolution=100, orient="horizontal", length=260,
-                            command=lambda v: self.opp.send(f"setoption name UCI_Elo value {v}"))
-        self.elo.set(1200)
-        self.elo.pack(fill="x")
-        self.show = tk.BooleanVar(value=True)
-        tk.Checkbutton(side, text="Show eval bar, arrow and lines", variable=self.show,
-                       command=self.refresh).pack(anchor="w")
-        row = tk.Frame(side)
-        row.pack(fill="x", pady=6)
-        tk.Button(row, text="New game", command=self.new_game).pack(side="left", expand=True, fill="x")
-        tk.Button(row, text="Undo", command=self.undo).pack(side="left", expand=True, fill="x")
-        self.status = tk.Label(side, text="", font=("TkDefaultFont", 11, "bold"))
-        self.status.pack(anchor="w", pady=(6, 2))
-        self.info = tk.Label(side, text="", justify="left", anchor="w", font=("DejaVu Sans Mono", 10),
-                             wraplength=300)
-        self.info.pack(anchor="w")
-
-        self.refresh()
+        self.start = chess.Board()
+        self.moves, self.ply = [], 0
+        self.cur = chess.Board()
+        self.flip, self.sel, self.drag = False, None, None
+        self.shapes = {}  # right-click drawings: (from, to) -> brush; from == to is a circle
+        self.rc_from = None
+        self.lines, self.depth = {}, 0
+        self.path = None
+        self.opp_asked = -1
+        self.S = 80
+        self._base_key = self._layer_key = None
+        self._render_pending = False
+        self.build_ui()
+        self.new_game()
         root.after(30, self.poll)
         root.protocol("WM_DELETE_WINDOW", self.quit)
 
-    # ---- game state ----
-    def white_to_move(self):
-        return len(self.moves) % 2 == 0
+    # ------------------------------------------------------------------ UI
+    def build_ui(self):
+        r = self.root
+        r.grid_columnconfigure(1, weight=1)
+        r.grid_rowconfigure(0, weight=1)
+        self.bar = tk.Canvas(r, width=14, bg=BG, highlightthickness=0)
+        self.bar.grid(row=0, column=0, sticky="ns", padx=(14, 6), pady=14)
+        self.bar.bind("<Configure>", lambda e: self.update_panel())
+        self.cv = tk.Canvas(r, bg=BG, highlightthickness=0)
+        self.cv.grid(row=0, column=1, sticky="nsew", pady=14)
+        self.cv.bind("<Configure>", lambda e: self.resize(e.width, e.height))
+        self.cv.bind("<ButtonPress-1>", self.on_press)
+        self.cv.bind("<B1-Motion>", self.on_motion)
+        self.cv.bind("<ButtonRelease-1>", self.on_release)
+        self.cv.bind("<ButtonPress-3>", self.on_rpress)
+        self.cv.bind("<ButtonRelease-3>", self.on_rrelease)
+        self.cv.bind("<Button-4>", lambda e: self.go_to(self.ply - 1))
+        self.cv.bind("<Button-5>", lambda e: self.go_to(self.ply + 1))
+        self.cv.bind("<MouseWheel>", lambda e: self.go_to(self.ply - (1 if e.delta > 0 else -1)))
+        self.img_id = self.cv.create_image(0, 0, anchor="nw")
 
-    def human_turn(self):
+        side = tk.Frame(r, bg=PANEL, width=360)
+        side.grid(row=0, column=2, sticky="ns", padx=14, pady=14)
+        side.pack_propagate(False)
+
+        head = tk.Frame(side, bg=PANEL)
+        head.pack(fill="x", padx=12, pady=(12, 4))
+        self.eval_lbl = tk.Label(head, text="", bg=PANEL, fg=BRIGHT, font=("DejaVu Sans", 20, "bold"))
+        self.eval_lbl.pack(side="left")
+        self.depth_lbl = tk.Label(head, text="", bg=PANEL, fg=MUTED, font=FONT, justify="left")
+        self.depth_lbl.pack(side="left", padx=10)
+        self.show = tk.BooleanVar(value=True)
+        tk.Checkbutton(head, text="Engine", variable=self.show, command=self.refresh, bg=PANEL, fg=TEXT,
+                       selectcolor=PANEL2, activebackground=PANEL, activeforeground=BRIGHT, bd=0,
+                       highlightthickness=0, font=FONT).pack(side="right")
+        self.line_lbls = []
+        for k in range(3):
+            row = tk.Frame(side, bg=PANEL2)
+            row.pack(fill="x", padx=12, pady=1)
+            pill = tk.Label(row, text="", width=6, font=("DejaVu Sans Mono", 10, "bold"), bg=PANEL2, fg=BRIGHT)
+            pill.pack(side="left")
+            txt = tk.Label(row, text="", anchor="w", bg=PANEL2, fg=TEXT, font=FONT, cursor="hand2")
+            txt.pack(side="left", fill="x", expand=True, padx=(6, 0))
+            txt.bind("<Button-1>", lambda e, k=k + 1: self.play_line(k))
+            self.line_lbls.append((pill, txt))
+
+        self.opening_lbl = tk.Label(side, text="", bg=PANEL, fg=MUTED, font=FONT, anchor="w", justify="left",
+                                    wraplength=330)
+        self.opening_lbl.pack(fill="x", padx=12, pady=(10, 2))
+
+        def btn(parent, text, cmd):
+            return tk.Button(parent, text=text, command=cmd, bg=PANEL2, fg=TEXT, activebackground="#3d3a37",
+                             activeforeground=BRIGHT, relief="flat", bd=0, highlightthickness=0, font=FONT,
+                             padx=8, pady=6, cursor="hand2")
+
+        # bottom controls are packed first (side=bottom) so the move list takes the remaining height
+        actions = tk.Frame(side, bg=PANEL)
+        actions.pack(side="bottom", fill="x", padx=12, pady=(6, 12))
+        btn(actions, "New", self.new_game).pack(side="left", expand=True, fill="x", padx=1)
+        btn(actions, "Import", self.import_dialog).pack(side="left", expand=True, fill="x", padx=1)
+        self.export_btn = btn(actions, "Export", self.export_menu)
+        self.export_btn.pack(side="left", expand=True, fill="x", padx=1)
+        btn(actions, "Games", self.history_dialog).pack(side="left", expand=True, fill="x", padx=1)
+
+        elo_row = tk.Frame(side, bg=PANEL)
+        elo_row.pack(side="bottom", fill="x", padx=12, pady=(6, 0))
+        tk.Label(elo_row, text="Kestrel Elo", bg=PANEL, fg=MUTED, font=FONT).pack(side="left")
+        self.elo = tk.IntVar(value=1200)
+
+        def step(d):
+            self.elo.set(max(400, min(2200, self.elo.get() + d)))
+
+        btn(elo_row, "+", lambda: step(100)).pack(side="right")
+        tk.Label(elo_row, textvariable=self.elo, width=5, bg=PANEL, fg=BRIGHT, font=("DejaVu Sans", 11, "bold")
+                 ).pack(side="right")
+        btn(elo_row, "−", lambda: step(-100)).pack(side="right")
+
+        modes = tk.Frame(side, bg=PANEL)
+        modes.pack(side="bottom", fill="x", padx=12)
+        self.mode = tk.StringVar(value="analysis")
+        for text, val in (("Analysis", "analysis"), ("Play White", "white"), ("Play Black", "black")):
+            tk.Radiobutton(modes, text=text, value=val, variable=self.mode, indicatoron=0, command=self.mode_changed,
+                           bg=PANEL2, fg=TEXT, selectcolor="#2c4a6e", activebackground="#3d3a37", relief="flat",
+                           bd=0, highlightthickness=0, font=FONT, padx=6, pady=6, cursor="hand2"
+                           ).pack(side="left", expand=True, fill="x", padx=1)
+
+        self.status = tk.Label(side, text="", bg=PANEL, fg=BRIGHT, font=("DejaVu Sans", 11, "bold"), anchor="w")
+        self.status.pack(side="bottom", fill="x", padx=12, pady=(4, 4))
+
+        nav = tk.Frame(side, bg=PANEL)
+        nav.pack(side="bottom", fill="x", padx=12, pady=6)
+        for text, cmd in (("⏮", lambda: self.go_to(0)), ("◀", lambda: self.go_to(self.ply - 1)),
+                          ("▶", lambda: self.go_to(self.ply + 1)), ("⏭", lambda: self.go_to(len(self.moves))),
+                          ("⇅", self.toggle_flip)):
+            btn(nav, text, cmd).pack(side="left", expand=True, fill="x", padx=1)
+
+        self.movelist = tk.Text(side, bg=PANEL, fg=TEXT, font=("DejaVu Sans", 11), bd=0, highlightthickness=0,
+                                cursor="arrow", wrap="none", tabs=(44, 150), padx=12, pady=6, height=6)
+        self.movelist.pack(fill="both", expand=True)
+        self.movelist.tag_config("num", foreground=MUTED)
+        self.movelist.tag_config("cur", background="#2c4a6e", foreground=BRIGHT)
+        self.movelist.config(state="disabled")
+
+        r.bind("<Left>", lambda e: self.go_to(self.ply - 1))
+        r.bind("<Right>", lambda e: self.go_to(self.ply + 1))
+        for k in ("<Up>", "<Home>"):
+            r.bind(k, lambda e: self.go_to(0))
+        for k in ("<Down>", "<End>"):
+            r.bind(k, lambda e: self.go_to(len(self.moves)))
+        r.bind("f", lambda e: self.toggle_flip())
+
+    # ------------------------------------------------------------------ game state
+    def human_turn(self, board=None):
+        b = board or self.cur
         m = self.mode.get()
-        return m == "Analyze" or (m == "Play as White") == self.white_to_move()
+        return m == "analysis" or (m == "white") == (b.turn == chess.WHITE)
 
-    def flipped(self):
-        return self.mode.get() == "Play as Black"
+    def at_end(self):
+        return self.ply == len(self.moves)
 
-    def play(self, m):
-        self.moves.append(m)
-        apply_move(self.board, m)
-        self.sel = None
+    def new_game(self, start=None, moves=None, path=None):
+        self.start = start or chess.Board()
+        self.moves = list(moves or [])
+        self.ply = len(self.moves)
+        self.path = path
+        self.flip = self.mode.get() == "black"
+        self.sel, self.shapes = None, {}
         self.refresh()
 
-    def new_game(self):
-        self.moves, self.board, self.sel = [], start_board(), None
+    def mode_changed(self):
+        self.flip = self.mode.get() == "black"
         self.refresh()
 
-    def undo(self):
-        if self.moves:
-            self.moves.pop()
-        if self.moves and not self.human_turn():  # also take back the engine's reply
-            self.moves.pop()
-        self.board = start_board()
-        for m in self.moves:
-            apply_move(self.board, m)
-        self.sel = None
+    def toggle_flip(self):
+        self.flip = not self.flip
+        self.update_panel()
+        self.schedule_render()
+
+    def go_to(self, ply):
+        ply = max(0, min(len(self.moves), ply))
+        if ply != self.ply:
+            self.ply = ply
+            self.sel, self.shapes = None, {}
+            self.refresh()
+
+    def play(self, move):
+        if self.ply < len(self.moves):  # moving from an earlier position replaces the rest of the game
+            del self.moves[self.ply:]
+        self.moves.append(move)
+        self.ply = len(self.moves)
+        self.sel, self.shapes = None, {}
+        self.save()
         self.refresh()
+
+    def play_line(self, k):
+        if k in self.lines and self.can_move():
+            try:
+                self.play(self.cur.parse_uci(self.lines[k][2][0]))
+            except (ValueError, IndexError):
+                pass
 
     def refresh(self):
-        """Position changed: restart analysis and, if it's the engine's turn, let it move."""
-        self.legal, self.legal_known, self.in_check, self.lines, self.depth = set(), False, False, {}, 0
-        self.ana.position(self.moves)
-        self.ana.send("legal")
-        if self.show.get():
-            self.ana.go("go infinite")
-        if not self.human_turn():
-            self.opp.position(self.moves)
-            self.opp.go("go movetime 1000")
-        self.draw()
+        """The viewed position changed: restart the engines and redraw."""
+        self.cur = self.start.copy(stack=False)
+        for m in self.moves[:self.ply]:
+            self.cur.push(m)
+        self.lines, self.depth = {}, 0
+        if self.show.get() and not self.cur.is_game_over():
+            self.ana.go(self.start, self.moves[:self.ply], "go infinite")
+        else:
+            self.ana.send("stop")
+        if self.at_end() and not self.human_turn() and not self.cur.is_game_over(claim_draw=True):
+            self.opp.go(self.start, self.moves, "go movetime 1000", f"setoption name UCI_Elo value {self.elo.get()}")
+            self.opp_asked = len(self.moves)
+        self.update_movelist()
+        self.update_panel()
+        self.schedule_render()
 
-    # ---- engine output ----
+    # ------------------------------------------------------------------ engine output
     def poll(self):
+        changed = False
         while not self.q.empty():
             who, t = self.q.get_nowait()
             if not t:
@@ -165,111 +342,483 @@ class App:
             if who == "ana":
                 if t[0] == "bestmove":
                     self.ana.done += 1
-                elif t[0] == "legal":
-                    self.in_check, self.legal, self.legal_known = t[1] == "1", set(t[2:]), True
-                    self.draw()
-                elif t[0] == "info" and "multipv" in t and "pv" in t and self.ana.current():
-                    self.read_info(t)
+                elif t[0] == "info" and "multipv" in t and "pv" in t and "score" in t and self.ana.current():
+                    k, i = int(t[t.index("multipv") + 1]), t.index("score")
+                    kind, val = t[i + 1], int(t[i + 2])
+                    if self.cur.turn == chess.BLACK:
+                        val = -val  # engine scores are from the side to move; show White's view
+                    self.lines[k] = (kind, val, t[t.index("pv") + 1:])
+                    self.depth = int(t[t.index("depth") + 1])
+                    changed = True
             elif t[0] == "bestmove":
                 self.opp.done += 1
-                if self.opp.done == self.opp.sent and not self.human_turn() and t[1] != "0000":
-                    self.play(t[1])
+                if self.opp.done == self.opp.sent and len(t) > 1 and t[1] != "0000":
+                    self.root.after(250, self.engine_move, t[1], self.opp.sent)
+        if changed:
+            self.update_panel()
+            self.schedule_render()
         self.root.after(30, self.poll)
 
-    def read_info(self, t):
-        k, depth = int(t[t.index("multipv") + 1]), int(t[t.index("depth") + 1])
-        i = t.index("score")
-        kind, val = t[i + 1], int(t[i + 2])
-        if not self.white_to_move():
-            val = -val  # engine scores are from the side to move; show White's view
-        self.lines[k] = (kind, val, t[t.index("pv") + 1:])
-        self.depth = depth
-        self.draw()
-
-    # ---- drawing ----
-    def xy(self, sq):
-        f, r = ord(sq[0]) - 97, int(sq[1]) - 1
-        if self.flipped():
-            f, r = 7 - f, 7 - r
-        return f * SQ, (7 - r) * SQ
-
-    def click(self, e):
-        f, r = e.x // SQ, 7 - e.y // SQ
-        if self.flipped():
-            f, r = 7 - f, 7 - r
-        if not (0 <= f < 8 and 0 <= r < 8) or not self.human_turn():
+    def engine_move(self, uci, token):
+        """Apply the opponent's move if nothing changed since it was asked."""
+        if token != self.opp.sent or len(self.moves) != self.opp_asked:
             return
-        sq = "abcdefgh"[f] + str(r + 1)
-        if self.sel:
-            m = self.sel + sq
-            # shortcut: always promotes to a queen; add a piece picker if under-promotion is wanted
-            for cand in (m, m + "q"):
-                if cand in self.legal:
-                    return self.play(cand)
-        p = self.board.get(sq)
-        self.sel = sq if p and p.isupper() == self.white_to_move() else None
-        self.draw()
+        b = self.start.copy(stack=False)
+        for m in self.moves:
+            b.push(m)
+        if self.human_turn(b):
+            return
+        try:
+            move = b.parse_uci(uci)
+        except ValueError:
+            return
+        follow = self.at_end()
+        self.moves.append(move)
+        if follow:
+            self.ply = len(self.moves)
+            self.sel = None
+        self.save()
+        self.refresh()
 
-    def draw(self):
-        cv = self.cv
-        cv.delete("all")
-        targets = {m[2:4] for m in self.legal if self.sel and m.startswith(self.sel)}
-        for f in range(8):
-            for r in range(8):
-                sq = "abcdefgh"[f] + str(r + 1)
-                x, y = self.xy(sq)
-                color = SEL if sq == self.sel else (LIGHT if (f + r) % 2 else DARK)
-                cv.create_rectangle(x, y, x + SQ, y + SQ, fill=color, outline="")
-                if sq in targets:
-                    cv.create_oval(x + SQ * .4, y + SQ * .4, x + SQ * .6, y + SQ * .6, fill="#6a8f3a", outline="")
-        for sq, p in self.board.items():
-            x, y = self.xy(sq)
-            cx, cy, font = x + SQ / 2, y + SQ / 2 + 2, ("DejaVu Sans", int(SQ * .62))
-            if p.isupper():  # white piece: white fill with a black outline glyph on top
-                cv.create_text(cx, cy, text=GLYPH[p.lower()], fill="white", font=font)
-                cv.create_text(cx, cy, text=OUTLINE[p.lower()], fill="black", font=font)
+    # ------------------------------------------------------------------ side panel
+    def san_line(self, board, ucis, limit=10):
+        b, out = board.copy(stack=False), []
+        for u in ucis[:limit]:
+            try:
+                m = b.parse_uci(u)
+            except ValueError:
+                break
+            if b.turn == chess.WHITE:
+                prefix = f"{b.fullmove_number}. "
             else:
-                cv.create_text(cx, cy, text=GLYPH[p], fill="black", font=font)
+                prefix = "" if out else f"{b.fullmove_number}… "
+            out.append(prefix + b.san(m))
+            b.push(m)
+        return " ".join(out)
 
+    def update_panel(self):
         show = self.show.get()
+        best = self.lines.get(1)
+        self.eval_lbl.config(text=fmt_score(best[0], best[1]) if show and best else "")
+        self.depth_lbl.config(text=f"Kestrel\ndepth {self.depth}" if show and self.depth else "")
+        for k, (pill, txt) in enumerate(self.line_lbls, 1):
+            line = self.lines.get(k) if show else None
+            if line:
+                white_better = line[1] >= 0
+                pill.config(text=fmt_score(line[0], line[1]), bg="#e8e6e3" if white_better else "#111",
+                            fg="#111" if white_better else "#e8e6e3")
+                txt.config(text=self.san_line(self.cur, line[2]))
+            else:
+                pill.config(text="", bg=PANEL2)
+                txt.config(text="")
         self.bar.delete("all")
-        if show and 1 in self.lines:
-            kind, val, pv = self.lines[1]
-            x1, y1 = self.xy(pv[0][:2])
-            x2, y2 = self.xy(pv[0][2:4])
-            cv.create_line(x1 + SQ / 2, y1 + SQ / 2, x2 + SQ / 2, y2 + SQ / 2, fill="#1e6fd9", width=10,
-                           arrow="last", arrowshape=(22, 26, 10), capstyle="round")
-            white = (1.0 if val > 0 else 0.0) if kind == "mate" else 1 / (1 + 10 ** (-val / 400))
-            if self.flipped():
-                white = 1 - white
-            h = 8 * SQ
-            self.bar.create_rectangle(0, 0, 24, h, fill="#333" if not self.flipped() else "#fff", outline="")
-            self.bar.create_rectangle(0, h * (1 - white), 24, h, fill="#fff" if not self.flipped() else "#333",
-                                      outline="")
-            self.bar.create_text(12, h - 10 if (white >= .5) else 10, text=self.fmt(kind, val), font=("TkDefaultFont", 7))
+        h = self.S * 8
+        if show and best:
+            w = win_percent(best[0], best[1]) / 100
+            if self.flip:
+                w = 1 - w
+            top, bottom = ("#fff", "#403d39") if self.flip else ("#403d39", "#fff")
+            self.bar.create_rectangle(0, 0, 14, h, fill=top, outline="")
+            self.bar.create_rectangle(0, h * (1 - w), 14, h, fill=bottom, outline="")
+            self.bar.create_line(0, h / 2, 14, h / 2, fill="#d85000")
+        b = self.cur
+        if b.is_game_over(claim_draw=True):
+            o = b.outcome(claim_draw=True)
+            reason = o.termination.name.replace("_", " ").capitalize()
+            text = f"{reason} — " + ("draw" if o.winner is None else ("White wins" if o.winner else "Black wins"))
+        elif not self.human_turn():
+            text = "Kestrel is thinking…" if self.at_end() else "Kestrel to move"
+        else:
+            text = ("White" if b.turn else "Black") + " to move" + (" — check" if b.is_check() else "")
+        self.status.config(text=text)
 
-        text = []
-        if show:
-            for k in sorted(self.lines):
-                kind, val, pv = self.lines[k]
-                text.append(f"{k}. {self.fmt(kind, val):>6}  {' '.join(pv[:8])}")
-            if self.depth:
-                text.append(f"\ndepth {self.depth}")
-        self.info.config(text="\n".join(text))
-        self.status.config(text=self.state_text())
+    def update_movelist(self):
+        t = self.movelist
+        t.config(state="normal")
+        t.delete("1.0", "end")
+        b = self.start.copy(stack=False)
+        if b.turn == chess.BLACK and self.moves:
+            t.insert("end", f"{b.fullmove_number}.", "num")
+            t.insert("end", "\t…")
+        for i, m in enumerate(self.moves):
+            if b.turn == chess.WHITE:
+                if i:
+                    t.insert("end", "\n")
+                t.insert("end", f"{b.fullmove_number}.", "num")
+            tag = f"m{i}"
+            t.insert("end", "\t")
+            t.insert("end", b.san(m), (tag, "cur") if i == self.ply - 1 else (tag,))
+            t.tag_bind(tag, "<Button-1>", lambda e, p=i + 1: self.go_to(p))
+            b.push(m)
+        t.config(state="disabled")
+        if self.ply:
+            t.see(f"m{self.ply - 1}.first")
+        # opening name: the last named position along the line; lookup by position handles transpositions
+        b = self.start.copy(stack=False)
+        name = self.openings.get(b.epd(), "")
+        for m in self.moves[:self.ply]:
+            b.push(m)
+            name = self.openings.get(b.epd(), name)
+        self.opening_lbl.config(text=name)
 
-    def fmt(self, kind, val):
-        if kind == "mate":
-            return f"#{val}" if val > 0 else f"-#{-val}"
-        return f"{val / 100:+.2f}"
+    # ------------------------------------------------------------------ board drawing
+    def resize(self, w, h):
+        S = max(30, min(w, h) // 8)
+        if S != self.S or self._base_key is None:
+            self.S = S
+            self.schedule_render()
+            self.update_panel()
 
-    def state_text(self):
-        mover = "White" if self.white_to_move() else "Black"
-        if self.legal_known and not self.legal:
-            return f"Checkmate — {'Black' if mover == 'White' else 'White'} wins" if self.in_check else "Stalemate — draw"
-        if not self.human_turn():
-            return "Kestrel is thinking…"
-        return f"{mover} to move" + (" (check)" if self.in_check else "")
+    def sq_xy(self, sq):
+        f, r = chess.square_file(sq), chess.square_rank(sq)
+        if self.flip:
+            return (7 - f) * self.S, r * self.S
+        return f * self.S, (7 - r) * self.S
+
+    def sq_at(self, x, y):
+        c, r = int(x // self.S), int(y // self.S)
+        if not (0 <= c < 8 and 0 <= r < 8):
+            return None
+        return chess.square(7 - c, r) if self.flip else chess.square(c, 7 - r)
+
+    def build_base(self):
+        S, N = self.S, self.S * 8
+        base = Image.new("RGBA", (N, N))
+        d = ImageDraw.Draw(base)
+        font = load_font(max(9, int(S * 0.17)))
+        for sq in chess.SQUARES:
+            x, y = self.sq_xy(sq)
+            light = (chess.square_file(sq) + chess.square_rank(sq)) % 2 == 1
+            d.rectangle([x, y, x + S, y + S], fill=LIGHT_SQ if light else DARK_SQ)
+            col = DARK_SQ if light else LIGHT_SQ
+            if x == 0:
+                d.text((x + S * 0.05, y + S * 0.03), str(chess.square_rank(sq) + 1), font=font, fill=col)
+            if y == 7 * S:
+                d.text((x + S * 0.95, y + S * 0.97), chess.FILE_NAMES[chess.square_file(sq)], font=font, fill=col,
+                       anchor="rd")
+        self.base = base
+        self.pieces = {k: v.resize((S, S), Image.LANCZOS) for k, v in self.piece_src.items()}
+        g = Image.radial_gradient("L").resize((S, S))
+        alpha = g.point(lambda v: 255 if v < 64 else max(0, int(255 * (228 - v) / 164)))
+        self.check_img = Image.new("RGBA", (S, S), (230, 0, 0, 255))
+        self.check_img.putalpha(alpha)
+        self._base_key = (S, self.flip)
+
+    def shape_layer(self, key):
+        """Arrows, circles and move hints, drawn supersampled then scaled down for smooth edges."""
+        if key == self._layer_key:
+            return self.layer
+        S, N = self.S, self.S * 8
+        big = Image.new("RGBA", (N * SS, N * SS), (0, 0, 0, 0))
+        d = ImageDraw.Draw(big)
+        k = S * SS
+
+        def center(sq):
+            x, y = self.sq_xy(sq)
+            return (x + S / 2) * SS, (y + S / 2) * SS
+
+        def arrow(a, b, color, width):
+            (x1, y1), (x2, y2) = center(a), center(b)
+            L = math.hypot(x2 - x1, y2 - y1)
+            ux, uy = (x2 - x1) / L, (y2 - y1) / L
+            px, py = -uy, ux
+            w, hl, hw = width * k / 2, k * 0.42, k * 0.26
+            x2, y2 = x2 - ux * k * 0.08, y2 - uy * k * 0.08
+            sx, sy = x2 - ux * hl, y2 - uy * hl
+            x1, y1 = x1 + ux * k * 0.12, y1 + uy * k * 0.12
+            d.polygon([(x1 + px * w, y1 + py * w), (sx + px * w, sy + py * w), (sx - px * w, sy - py * w),
+                       (x1 - px * w, y1 - py * w)], fill=color)
+            d.polygon([(sx + px * hw, sy + py * hw), (x2, y2), (sx - px * hw, sy - py * hw)], fill=color)
+
+        hints, engine, drawn = key[2], key[4], key[5]
+        for to, capture in hints:
+            cx, cy = center(to)
+            if capture:
+                r = k * 0.47
+                d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(20, 85, 30, 110), width=int(k * 0.08))
+            else:
+                r = k * 0.15
+                d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(20, 85, 30, 110))
+        for i, (a, b) in reversed(list(enumerate(engine))):
+            rgba = ENGINE_ARROWS[i]
+            arrow(a, b, rgba[:4], rgba[4])
+        for (a, b), brush in drawn:
+            color = BRUSHES[brush]
+            if a == b:
+                cx, cy = center(a)
+                r = k * 0.46
+                d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color, width=int(k * 0.07))
+            else:
+                arrow(a, b, color, 0.16)
+        self.layer = big.resize((N, N), Image.LANCZOS)
+        self._layer_key = key
+        return self.layer
+
+    def schedule_render(self):
+        if not self._render_pending:
+            self._render_pending = True
+            self.root.after_idle(self.render)
+
+    def render(self):
+        self._render_pending = False
+        if self._base_key != (self.S, self.flip):
+            self.build_base()
+        S, b = self.S, self.cur
+        img = self.base.copy()
+        overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        hl = ImageDraw.Draw(overlay)
+        if self.ply:
+            m = self.moves[self.ply - 1]
+            for sq in (m.from_square, m.to_square):
+                x, y = self.sq_xy(sq)
+                hl.rectangle([x, y, x + S - 1, y + S - 1], fill=(155, 199, 0, 105))
+        if self.sel is not None:
+            x, y = self.sq_xy(self.sel)
+            hl.rectangle([x, y, x + S - 1, y + S - 1], fill=(20, 85, 30, 128))
+        img.alpha_composite(overlay)
+        if b.is_check():
+            img.alpha_composite(self.check_img, dest=self.sq_xy(b.king(b.turn)))
+        drag_from = self.drag[0] if self.drag else None
+        for sq, p in b.piece_map().items():
+            if sq != drag_from:
+                img.alpha_composite(self.pieces[p.symbol()], dest=self.sq_xy(sq))
+        hints = ()
+        if self.sel is not None:
+            hints = tuple(sorted({(m.to_square, b.piece_at(m.to_square) is not None or b.is_en_passant(m))
+                                  for m in b.legal_moves if m.from_square == self.sel}))
+        engine = ()
+        if self.show.get():
+            engine = tuple((chess.parse_square(l[2][0][:2]), chess.parse_square(l[2][0][2:4]))
+                           for _, l in sorted(self.lines.items()) if l[2])
+        key = (S, self.flip, hints, self.sel, engine, tuple(sorted(self.shapes.items())))
+        img.alpha_composite(self.shape_layer(key))
+        self.photo = ImageTk.PhotoImage(img)
+        self.cv.itemconfig(self.img_id, image=self.photo)
+        if self.drag:
+            self.cv.tag_raise(self.drag[2])
+
+    # ------------------------------------------------------------------ mouse
+    def can_move(self):
+        return self.human_turn() and not self.cur.is_game_over(claim_draw=True)
+
+    def on_press(self, e):
+        self.shapes = {}
+        sq = self.sq_at(e.x, e.y)
+        if sq is None or not self.can_move():
+            self.sel = None
+            return self.schedule_render()
+        if self.sel is not None and self.try_move(self.sel, sq):
+            return
+        p = self.cur.piece_at(sq)
+        if p and p.color == self.cur.turn:
+            self.sel = sq
+            self.drag_photo = ImageTk.PhotoImage(self.pieces[p.symbol()])
+            item = self.cv.create_image(e.x, e.y, image=self.drag_photo)
+            self.drag = (sq, self.drag_photo, item)
+        else:
+            self.sel = None
+        self.schedule_render()
+
+    def on_motion(self, e):
+        if self.drag:
+            self.cv.coords(self.drag[2], e.x, e.y)
+
+    def on_release(self, e):
+        if not self.drag:
+            return
+        frm, _, item = self.drag
+        self.cv.delete(item)
+        self.drag = None
+        to = self.sq_at(e.x, e.y)
+        if to is not None and to != frm and self.try_move(frm, to):
+            return
+        self.schedule_render()
+
+    def try_move(self, frm, to):
+        options = [m for m in self.cur.legal_moves if m.from_square == frm and m.to_square == to]
+        if not options:
+            return False
+        if len(options) == 1:
+            self.play(options[0])
+            return True
+        menu = tk.Menu(self.root, tearoff=0, bg=PANEL2, fg=BRIGHT, font=("DejaVu Sans", 12))
+        for piece, name in ((chess.QUEEN, "♛ Queen"), (chess.KNIGHT, "♞ Knight"), (chess.ROOK, "♜ Rook"),
+                            (chess.BISHOP, "♝ Bishop")):
+            menu.add_command(label=name, command=lambda pc=piece: self.play(chess.Move(frm, to, promotion=pc)))
+        x, y = self.sq_xy(to)
+        menu.tk_popup(self.cv.winfo_rootx() + x + self.S // 2, self.cv.winfo_rooty() + y + self.S // 2)
+        return True
+
+    def on_rpress(self, e):
+        self.rc_from = self.sq_at(e.x, e.y)
+
+    def on_rrelease(self, e):
+        to = self.sq_at(e.x, e.y)
+        if self.rc_from is None or to is None:
+            return
+        shift, ctrl, alt = e.state & 0x1, e.state & 0x4, e.state & 0x8
+        brush = "yellow" if shift and (alt or ctrl) else "red" if shift else "blue" if (alt or ctrl) else "green"
+        key = (self.rc_from, to)
+        if self.shapes.get(key) == brush:
+            del self.shapes[key]
+        else:
+            self.shapes[key] = brush
+        self.rc_from = None
+        self.schedule_render()
+
+    # ------------------------------------------------------------------ games: save, history, import, export
+    def pgn(self):
+        b = self.start.copy(stack=False)
+        for m in self.moves:
+            b.push(m)
+        g = chess.pgn.Game.from_board(b)
+        mode, elo = self.mode.get(), self.elo.get()
+        g.headers["Event"] = "Kestrel analysis" if mode == "analysis" else "Game vs Kestrel"
+        g.headers["Site"] = "Kestrel"
+        g.headers["Date"] = datetime.date.today().strftime("%Y.%m.%d")
+        g.headers["White"] = "You" if mode == "white" else f"Kestrel ({elo})" if mode == "black" else "?"
+        g.headers["Black"] = "You" if mode == "black" else f"Kestrel ({elo})" if mode == "white" else "?"
+        g.headers["Result"] = b.result(claim_draw=True)
+        return str(g)
+
+    def save(self):
+        """Every game with at least one move is kept in the history folder, updated after each move."""
+        if not self.moves:
+            return
+        if not self.path:
+            os.makedirs(GAMES, exist_ok=True)
+            self.path = os.path.join(GAMES, datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + ".pgn")
+        try:
+            with open(self.path, "w", encoding="utf-8") as f:
+                f.write(self.pgn() + "\n")
+        except OSError as err:
+            self.status.config(text=f"Could not save game: {err.strerror}")
+
+    def load_pgn_text(self, text, path=None):
+        """Load a PGN or FEN. Returns an error message, or None on success."""
+        text = text.strip()
+        if not text:
+            return "Nothing to import."
+        try:
+            board = chess.Board(text)  # a FEN
+        except ValueError:
+            board = None
+        if board is not None:
+            self.mode.set("analysis")
+            self.new_game(start=board, path=path)
+            return None
+        game = chess.pgn.read_game(io.StringIO(text))
+        if game is None:
+            return "Not a valid PGN or FEN."
+        if game.errors:
+            return f"PGN error: {game.errors[0]}"
+        moves = list(game.mainline_moves())
+        if not moves and "FEN" not in game.headers:
+            return "No moves found in that PGN."
+        self.mode.set("analysis")
+        self.new_game(start=game.board(), moves=moves, path=path)
+        if path is None:
+            self.save()
+        return None
+
+    def dialog(self, title, w, h):
+        top = tk.Toplevel(self.root, bg=PANEL)
+        top.title(title)
+        top.geometry(f"{w}x{h}")
+        top.transient(self.root)
+        return top
+
+    def import_dialog(self):
+        top = self.dialog("Import game", 560, 380)
+        tk.Label(top, text="Paste a PGN or a FEN", bg=PANEL, fg=TEXT, font=FONT).pack(anchor="w", padx=12, pady=(12, 4))
+        row = tk.Frame(top, bg=PANEL)
+        row.pack(side="bottom", fill="x", padx=12, pady=12)
+        err = tk.Label(top, text="", bg=PANEL, fg="#e06c5c", font=FONT, anchor="w")
+        err.pack(side="bottom", fill="x", padx=12)
+        txt = tk.Text(top, bg=PANEL2, fg=BRIGHT, insertbackground=BRIGHT, font=MONO, bd=0, highlightthickness=0)
+        txt.pack(fill="both", expand=True, padx=12)
+
+        def load():
+            problem = self.load_pgn_text(txt.get("1.0", "end"))
+            if problem:
+                err.config(text=problem)
+            else:
+                top.destroy()
+
+        def open_file():
+            path = filedialog.askopenfilename(parent=top, filetypes=[("PGN", "*.pgn"), ("All files", "*")])
+            if path:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    txt.delete("1.0", "end")
+                    txt.insert("1.0", f.read())
+
+        for text, cmd in (("Import", load), ("Open file…", open_file), ("Cancel", top.destroy)):
+            tk.Button(row, text=text, command=cmd, bg=PANEL2, fg=TEXT, relief="flat", bd=0, padx=12, pady=6,
+                      activebackground="#3d3a37", font=FONT).pack(side="left", padx=(0, 4))
+        txt.focus_set()
+
+    def export_menu(self):
+        menu = tk.Menu(self.root, tearoff=0, bg=PANEL2, fg=BRIGHT, font=FONT)
+        menu.add_command(label="Copy PGN", command=lambda: self.copy(self.pgn()))
+        menu.add_command(label="Copy FEN of this position", command=lambda: self.copy(self.cur.fen()))
+        menu.add_command(label="Save PGN file…", command=self.save_as)
+        b = self.export_btn
+        menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+
+    def copy(self, text):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.status.config(text="Copied to clipboard")
+
+    def save_as(self):
+        path = filedialog.asksaveasfilename(defaultextension=".pgn", filetypes=[("PGN", "*.pgn")])
+        if path:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.pgn() + "\n")
+
+    def history_dialog(self):
+        top = self.dialog("Games", 620, 420)
+        row = tk.Frame(top, bg=PANEL)
+        row.pack(side="bottom", fill="x", padx=12, pady=(0, 12))
+        lb = tk.Listbox(top, bg=PANEL2, fg=TEXT, selectbackground=ACCENT, font=MONO, bd=0, highlightthickness=0,
+                        activestyle="none")
+        lb.pack(fill="both", expand=True, padx=12, pady=12)
+        files = sorted((f for f in os.listdir(GAMES) if f.endswith(".pgn")), reverse=True) if os.path.isdir(GAMES) else []
+        for f in files:
+            with open(os.path.join(GAMES, f), encoding="utf-8", errors="replace") as fh:
+                h = chess.pgn.read_headers(fh) or {}
+            when = f"{f[:10]} {f[11:16].replace('-', ':')}"
+            lb.insert("end", f"{when}  {h.get('White', '?')} – {h.get('Black', '?')}  {h.get('Result', '*')}")
+        if not files:
+            lb.insert("end", "No saved games yet. Games are saved automatically as you play.")
+
+        def chosen():
+            s = lb.curselection()
+            return os.path.join(GAMES, files[s[0]]) if s and files else None
+
+        def open_game(_=None):
+            path = chosen()
+            if path:
+                with open(path, encoding="utf-8") as f:
+                    problem = self.load_pgn_text(f.read(), path=path)
+                if problem:
+                    messagebox.showerror("Kestrel", problem, parent=top)
+                else:
+                    top.destroy()
+
+        def delete():
+            path = chosen()
+            if path and messagebox.askyesno("Kestrel", "Delete this game?", parent=top):
+                os.remove(path)
+                if self.path == path:
+                    self.path = None
+                top.destroy()
+                self.history_dialog()
+
+        lb.bind("<Double-Button-1>", open_game)
+        for text, cmd in (("Open", open_game), ("Delete", delete), ("Close", top.destroy)):
+            tk.Button(row, text=text, command=cmd, bg=PANEL2, fg=TEXT, relief="flat", bd=0, padx=12, pady=6,
+                      activebackground="#3d3a37", font=FONT).pack(side="left", padx=(0, 4))
 
     def quit(self):
         for e in (self.ana, self.opp):
@@ -279,5 +828,12 @@ class App:
 
 if __name__ == "__main__":
     if not os.path.exists(ENGINE):
-        sys.exit(f"Engine not found at {ENGINE}. Run `make` first.")
+        msg = f"Engine not found at {ENGINE}.\nBuild it first with: make"
+        try:
+            _r = tk.Tk()
+            _r.withdraw()
+            messagebox.showerror("Kestrel", msg)
+        except tk.TclError:
+            pass
+        sys.exit(msg)
     App(tk.Tk()).root.mainloop()
