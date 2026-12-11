@@ -1,7 +1,6 @@
 # A chess engine in C
 
-A small, dependency-free UCI chess engine (one C file). Built to run on a Raspberry Pi
-inside a self-moving chessboard.
+A small, dependency-free UCI chess engine (one C file). 
 
 ## Features
 - Legal move generation, verified against standard perft suites
