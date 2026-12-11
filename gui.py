@@ -1165,7 +1165,8 @@ def selftest(app):
 
     def tick():  # the UI loop must keep ticking while the engine searches
         now = time.monotonic()
-        gaps.append(now - last[0])
+        if now - t0 > 1.5:  # skip window mapping and first render; by now the engine is thinking
+            gaps.append((now - last[0], round(now - t0, 2)))
         last[0] = now
         if now - t0 < 6:
             app.root.after(10, tick)
@@ -1174,7 +1175,9 @@ def selftest(app):
             res["analysis_depth"] = app.depth
             res["openings"] = len(app.openings)
             res["book_file"] = os.path.exists(os.path.join(HERE, "book", "book.bin"))
-            res["max_ui_gap_ms"] = round(max(gaps) * 1000)
+            gap, at = max(gaps)
+            res["max_ui_gap_ms"], res["max_gap_at_s"] = round(gap * 1000), at
+            res["ui_ticks"] = len(gaps)
             res["errors"] = app.errors
             ok = not app.errors and bool(app.engine_id) and app.depth >= 5 and res["openings"] > 1000 and res["book_file"] \
                 and res["max_ui_gap_ms"] < 250

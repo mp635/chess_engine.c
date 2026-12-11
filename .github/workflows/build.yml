@@ -92,16 +92,24 @@ jobs:
         with: { python-version: "${{ env.PYTHON_VERSION }}" }
       - uses: msys2/setup-msys2@v2
         id: msys2
-        with: { msystem: MINGW64, install: mingw-w64-x86_64-gcc, path-type: inherit }
+        with: { msystem: UCRT64, install: mingw-w64-ucrt-x86_64-gcc, path-type: inherit }
       - name: Put MinGW gcc on PATH
         shell: pwsh
-        run: echo "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin" >> $env:GITHUB_PATH
+        run: echo "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" >> $env:GITHUB_PATH
       - name: Install Inno Setup if missing
         shell: pwsh
         run: if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
       - run: pip install ${{ env.PY_DEPS }}
       - name: Build installer
         run: python packaging/build.py
+      - name: Show build output and any Defender detections
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem dist\Kestrel | Format-Table Name, Length
+          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, AntivirusEnabled
+          Get-MpThreatDetection | Format-List
+          Get-MpThreat | Format-List
       - name: GUI executable has no console window
         run: |
           python -c "import struct,sys; d=open('dist/Kestrel/Kestrel.exe','rb').read(); o=struct.unpack_from('<I',d,0x3c)[0]; s=struct.unpack_from('<H',d,o+24+68)[0]; print('PE subsystem',s); sys.exit(s!=2)"
