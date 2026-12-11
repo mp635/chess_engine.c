@@ -8,10 +8,13 @@ analyze games — eval bar, best-move arrows, top engine lines and the Lichess o
 ## Features
 
 **Play and analyze**
-- Play White or Black against Kestrel at **400–2200 Elo**, or analyze freely
-- Live **eval bar**, blue **best-move arrows** and the **top 3 engine lines** (click a line to play it)
+- **Play vs computer**: choose Kestrel's rating (**400–2200**); its thinking stays hidden while you play.
+  Use **⇅ Flip board** to play Black
+- **Analysis**: live **eval bar**, blue **best-move arrows** and the **top 3 engine lines** (click a line
+  to play it). Finished a game? Switch to Analysis to review it
+- Smooth piece animations; drag pieces or click to move
 - Shows the **opening name** of the current position (3,865 named openings)
-- Step through the game with ← → (↑/↓ jump to start/end), the mouse wheel or the buttons;
+- Click any move in the list to jump to it, or step with ← → (↑/↓ start/end), the mouse wheel or the buttons;
   play a different move from any earlier position to try another line
 - **Draw on the board** like on lichess: right-click drag for arrows, right-click a square for a circle
   (Shift = red, Ctrl/Alt = blue, Shift+Ctrl = yellow)

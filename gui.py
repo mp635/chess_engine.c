@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Kestrel — chess GUI for the Kestrel engine.
 
-Play against the engine at a chosen Elo or analyze: eval bar, best-move arrows, top 3 lines,
-move list with navigation, saved game history, PGN/FEN import and export, right-click arrows.
+Two modes: Analysis (eval bar, best-move arrows, top 3 lines) and Play vs computer at a chosen
+rating, with the engine's thinking hidden. Move list with navigation, saved game history,
+PGN/FEN import and export, right-click arrows, animated moves.
 
 Usage: python3 gui.py [path/to/kestrel]
-Needs: python, tk, python-chess, python-pillow  (Arch: sudo pacman -S python tk python-chess python-pillow)
+Needs: python, tk, python-pillow, python-chess
 """
 import datetime
 import io
@@ -15,6 +16,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
@@ -23,7 +25,8 @@ try:
     import chess.pgn
     from PIL import Image, ImageDraw, ImageFont, ImageTk
 except ImportError as err:  # launched from the app menu there is no terminal, so show a dialog
-    msg = f"Missing Python library: {err.name}\n\nOn Arch Linux run:\n  sudo pacman -S python-chess python-pillow"
+    msg = (f"Missing Python library: {err.name}\n\nOn Arch Linux run:\n  sudo pacman -S python-pillow\n"
+           "  pip install --user --break-system-packages chess")
     try:
         _r = tk.Tk()
         _r.withdraw()
@@ -39,12 +42,14 @@ GAMES = os.path.join(DATA, "games")
 
 # lichess-like dark theme
 BG, PANEL, PANEL2 = "#161512", "#262421", "#302e2c"
-TEXT, BRIGHT, MUTED, ACCENT = "#bababa", "#e8e6e3", "#7a7775", "#3692e7"
+TEXT, BRIGHT, MUTED, ACCENT, SELECT = "#bababa", "#e8e6e3", "#7a7775", "#3692e7", "#2c4a6e"
 LIGHT_SQ, DARK_SQ = (240, 217, 181), (181, 136, 99)
 BRUSHES = {"green": (21, 120, 27, 204), "red": (136, 32, 32, 204), "blue": (0, 48, 136, 204),
            "yellow": (230, 143, 0, 204)}
 ENGINE_ARROWS = [(0, 48, 136, 170, 0.16), (0, 48, 136, 100, 0.10), (0, 48, 136, 70, 0.08)]  # rgba, width
-SS = 3  # supersampling for smooth arrows and circles
+SS = 2            # supersampling for smooth arrows and circles
+ANIM_MS = 200     # piece slide duration
+PANEL_MS = 120    # engine lines refresh at most this often
 FONT = ("DejaVu Sans", 10)
 MONO = ("DejaVu Sans Mono", 10)
 
@@ -140,28 +145,38 @@ class App:
         self.start = chess.Board()
         self.moves, self.ply = [], 0
         self.cur = chess.Board()
+        self.mode = "analysis"
         self.flip, self.sel, self.drag = False, None, None
         self.shapes = {}  # right-click drawings: (from, to) -> brush; from == to is a circle
         self.rc_from = None
-        self.lines, self.depth = {}, 0
+        self.lines, self.stale, self.depth = {}, False, 0
+        self.bar_value, self.bar_target = 50.0, 50.0
+        self.anim, self.shown = None, None
         self.path = None
-        self.opp_asked = -1
+        self.opp_asked, self.opp_time = -1, 0.0
         self.S = 80
-        self._base_key = self._layer_key = None
+        self._base_key = self._layer_key = self._arrows = None
         self._render_pending = False
         self.build_ui()
         self.new_game()
         root.after(30, self.poll)
+        root.after(PANEL_MS, self.panel_tick)
+        root.after(16, self.bar_tick)
         root.protocol("WM_DELETE_WINDOW", self.quit)
 
     # ------------------------------------------------------------------ UI
+    def button(self, parent, text, cmd, **kw):
+        opts = dict(bg=PANEL2, fg=TEXT, activebackground="#3d3a37", activeforeground=BRIGHT, relief="flat", bd=0,
+                    highlightthickness=0, font=FONT, padx=8, pady=6, cursor="hand2")
+        opts.update(kw)
+        return tk.Button(parent, text=text, command=cmd, **opts)
+
     def build_ui(self):
         r = self.root
         r.grid_columnconfigure(1, weight=1)
         r.grid_rowconfigure(0, weight=1)
         self.bar = tk.Canvas(r, width=14, bg=BG, highlightthickness=0)
         self.bar.grid(row=0, column=0, sticky="ns", padx=(14, 6), pady=14)
-        self.bar.bind("<Configure>", lambda e: self.update_panel())
         self.cv = tk.Canvas(r, bg=BG, highlightthickness=0)
         self.cv.grid(row=0, column=1, sticky="nsew", pady=14)
         self.cv.bind("<Configure>", lambda e: self.resize(e.width, e.height))
@@ -179,8 +194,19 @@ class App:
         side.grid(row=0, column=2, sticky="ns", padx=14, pady=14)
         side.pack_propagate(False)
 
-        head = tk.Frame(side, bg=PANEL)
-        head.pack(fill="x", padx=12, pady=(12, 4))
+        # mode switch
+        modes = tk.Frame(side, bg=PANEL)
+        modes.pack(fill="x", padx=12, pady=(12, 8))
+        self.mode_btns = {}
+        for text, val in (("Analysis", "analysis"), ("Play vs computer", "play")):
+            b = self.button(modes, text, lambda v=val: self.set_mode(v))
+            b.pack(side="left", expand=True, fill="x", padx=1)
+            self.mode_btns[val] = b
+
+        # analysis card: eval, depth, engine toggle, top 3 lines
+        self.ana_card = tk.Frame(side, bg=PANEL)
+        head = tk.Frame(self.ana_card, bg=PANEL)
+        head.pack(fill="x", padx=12, pady=(4, 4))
         self.eval_lbl = tk.Label(head, text="", bg=PANEL, fg=BRIGHT, font=("DejaVu Sans", 20, "bold"))
         self.eval_lbl.pack(side="left")
         self.depth_lbl = tk.Label(head, text="", bg=PANEL, fg=MUTED, font=FONT, justify="left")
@@ -191,7 +217,7 @@ class App:
                        highlightthickness=0, font=FONT).pack(side="right")
         self.line_lbls = []
         for k in range(3):
-            row = tk.Frame(side, bg=PANEL2)
+            row = tk.Frame(self.ana_card, bg=PANEL2)
             row.pack(fill="x", padx=12, pady=1)
             pill = tk.Label(row, text="", width=6, font=("DejaVu Sans Mono", 10, "bold"), bg=PANEL2, fg=BRIGHT)
             pill.pack(side="left")
@@ -200,61 +226,55 @@ class App:
             txt.bind("<Button-1>", lambda e, k=k + 1: self.play_line(k))
             self.line_lbls.append((pill, txt))
 
-        self.opening_lbl = tk.Label(side, text="", bg=PANEL, fg=MUTED, font=FONT, anchor="w", justify="left",
-                                    wraplength=330)
-        self.opening_lbl.pack(fill="x", padx=12, pady=(10, 2))
-
-        def btn(parent, text, cmd):
-            return tk.Button(parent, text=text, command=cmd, bg=PANEL2, fg=TEXT, activebackground="#3d3a37",
-                             activeforeground=BRIGHT, relief="flat", bd=0, highlightthickness=0, font=FONT,
-                             padx=8, pady=6, cursor="hand2")
-
-        # bottom controls are packed first (side=bottom) so the move list takes the remaining height
-        actions = tk.Frame(side, bg=PANEL)
-        actions.pack(side="bottom", fill="x", padx=12, pady=(6, 12))
-        btn(actions, "New", self.new_game).pack(side="left", expand=True, fill="x", padx=1)
-        btn(actions, "Import", self.import_dialog).pack(side="left", expand=True, fill="x", padx=1)
-        self.export_btn = btn(actions, "Export", self.export_menu)
-        self.export_btn.pack(side="left", expand=True, fill="x", padx=1)
-        btn(actions, "Games", self.history_dialog).pack(side="left", expand=True, fill="x", padx=1)
-
-        elo_row = tk.Frame(side, bg=PANEL)
-        elo_row.pack(side="bottom", fill="x", padx=12, pady=(6, 0))
-        tk.Label(elo_row, text="Kestrel Elo", bg=PANEL, fg=MUTED, font=FONT).pack(side="left")
+        # play card: opponent rating
+        self.play_card = tk.Frame(side, bg=PANEL)
+        row = tk.Frame(self.play_card, bg=PANEL)
+        row.pack(fill="x", padx=12, pady=(4, 4))
+        tk.Label(row, text="Kestrel", bg=PANEL, fg=BRIGHT, font=("DejaVu Sans", 16, "bold")).pack(side="left")
         self.elo = tk.IntVar(value=1200)
 
         def step(d):
             self.elo.set(max(400, min(2200, self.elo.get() + d)))
 
-        btn(elo_row, "+", lambda: step(100)).pack(side="right")
-        tk.Label(elo_row, textvariable=self.elo, width=5, bg=PANEL, fg=BRIGHT, font=("DejaVu Sans", 11, "bold")
+        self.button(row, "+", lambda: step(100)).pack(side="right")
+        tk.Label(row, textvariable=self.elo, width=5, bg=PANEL, fg=BRIGHT, font=("DejaVu Sans", 13, "bold")
                  ).pack(side="right")
-        btn(elo_row, "−", lambda: step(-100)).pack(side="right")
+        self.button(row, "−", lambda: step(-100)).pack(side="right")
+        tk.Label(self.play_card, text="Rating — the engine's thinking stays hidden while you play.", bg=PANEL,
+                 fg=MUTED, font=FONT, anchor="w", wraplength=330, justify="left").pack(fill="x", padx=12)
 
-        modes = tk.Frame(side, bg=PANEL)
-        modes.pack(side="bottom", fill="x", padx=12)
-        self.mode = tk.StringVar(value="analysis")
-        for text, val in (("Analysis", "analysis"), ("Play White", "white"), ("Play Black", "black")):
-            tk.Radiobutton(modes, text=text, value=val, variable=self.mode, indicatoron=0, command=self.mode_changed,
-                           bg=PANEL2, fg=TEXT, selectcolor="#2c4a6e", activebackground="#3d3a37", relief="flat",
-                           bd=0, highlightthickness=0, font=FONT, padx=6, pady=6, cursor="hand2"
-                           ).pack(side="left", expand=True, fill="x", padx=1)
+        self.opening_lbl = tk.Label(side, text="", bg=PANEL, fg=MUTED, font=FONT, anchor="w", justify="left",
+                                    wraplength=330)
+        self.opening_lbl.pack(fill="x", padx=12, pady=(10, 2))
+
+        # bottom controls are packed first (side=bottom) so the move list takes the remaining height
+        actions = tk.Frame(side, bg=PANEL)
+        actions.pack(side="bottom", fill="x", padx=12, pady=(6, 12))
+        self.button(actions, "New game", self.new_game).pack(side="left", expand=True, fill="x", padx=1)
+        self.button(actions, "Import", self.import_dialog).pack(side="left", expand=True, fill="x", padx=1)
+        self.export_btn = self.button(actions, "Export", self.export_menu)
+        self.export_btn.pack(side="left", expand=True, fill="x", padx=1)
+        self.button(actions, "Games", self.history_dialog).pack(side="left", expand=True, fill="x", padx=1)
+
+        self.flip_btn = self.button(side, "", self.toggle_flip, font=("DejaVu Sans", 11))
+        self.flip_btn.pack(side="bottom", fill="x", padx=13, pady=(2, 0))
 
         self.status = tk.Label(side, text="", bg=PANEL, fg=BRIGHT, font=("DejaVu Sans", 11, "bold"), anchor="w")
-        self.status.pack(side="bottom", fill="x", padx=12, pady=(4, 4))
+        self.status.pack(side="bottom", fill="x", padx=12, pady=(6, 4))
 
         nav = tk.Frame(side, bg=PANEL)
-        nav.pack(side="bottom", fill="x", padx=12, pady=6)
+        nav.pack(side="bottom", fill="x", padx=12, pady=(6, 0))
         for text, cmd in (("⏮", lambda: self.go_to(0)), ("◀", lambda: self.go_to(self.ply - 1)),
-                          ("▶", lambda: self.go_to(self.ply + 1)), ("⏭", lambda: self.go_to(len(self.moves))),
-                          ("⇅", self.toggle_flip)):
-            btn(nav, text, cmd).pack(side="left", expand=True, fill="x", padx=1)
+                          ("▶", lambda: self.go_to(self.ply + 1)), ("⏭", lambda: self.go_to(len(self.moves)))):
+            self.button(nav, text, cmd).pack(side="left", expand=True, fill="x", padx=1)
 
         self.movelist = tk.Text(side, bg=PANEL, fg=TEXT, font=("DejaVu Sans", 11), bd=0, highlightthickness=0,
                                 cursor="arrow", wrap="none", tabs=(44, 150), padx=12, pady=6, height=6)
         self.movelist.pack(fill="both", expand=True)
         self.movelist.tag_config("num", foreground=MUTED)
-        self.movelist.tag_config("cur", background="#2c4a6e", foreground=BRIGHT)
+        self.movelist.tag_config("hover", background="#34322f", foreground=BRIGHT)
+        self.movelist.tag_config("cur", background=SELECT, foreground=BRIGHT)
+        self.movelist.tag_raise("cur")
         self.movelist.config(state="disabled")
 
         r.bind("<Left>", lambda e: self.go_to(self.ply - 1))
@@ -265,32 +285,56 @@ class App:
             r.bind(k, lambda e: self.go_to(len(self.moves)))
         r.bind("f", lambda e: self.toggle_flip())
 
+    def update_mode_ui(self):
+        for val, b in self.mode_btns.items():
+            b.config(bg=SELECT if val == self.mode else PANEL2, fg=BRIGHT if val == self.mode else TEXT)
+        card, other = (self.ana_card, self.play_card) if self.mode == "analysis" else (self.play_card, self.ana_card)
+        other.pack_forget()
+        card.pack(fill="x", before=self.opening_lbl)
+        if self.mode == "play":
+            self.flip_btn.config(text="⇅   Flip board — you play " + ("Black" if self.flip else "White"))
+        else:
+            self.flip_btn.config(text="⇅   Flip board")
+
     # ------------------------------------------------------------------ game state
+    def you(self):
+        return chess.BLACK if self.flip else chess.WHITE
+
     def human_turn(self, board=None):
         b = board or self.cur
-        m = self.mode.get()
-        return m == "analysis" or (m == "white") == (b.turn == chess.WHITE)
+        return self.mode == "analysis" or b.turn == self.you()
+
+    def analysing(self):
+        return self.mode == "analysis" and self.show.get()
 
     def at_end(self):
         return self.ply == len(self.moves)
+
+    def set_mode(self, mode):
+        """Switching mode keeps the game: finish a game, then switch to Analysis to review it."""
+        if mode != self.mode:
+            self.mode = mode
+            self.update_mode_ui()
+            self.refresh(animate=False)
 
     def new_game(self, start=None, moves=None, path=None):
         self.start = start or chess.Board()
         self.moves = list(moves or [])
         self.ply = len(self.moves)
         self.path = path
-        self.flip = self.mode.get() == "black"
         self.sel, self.shapes = None, {}
-        self.refresh()
-
-    def mode_changed(self):
-        self.flip = self.mode.get() == "black"
-        self.refresh()
+        self.update_mode_ui()
+        self.refresh(animate=False)
 
     def toggle_flip(self):
+        """Flips the board. In Play mode this also switches your side."""
         self.flip = not self.flip
-        self.update_panel()
-        self.schedule_render()
+        self.update_mode_ui()
+        if self.mode == "play":
+            self.refresh(animate=False)
+        else:
+            self.update_panel()
+            self.schedule_render()
 
     def go_to(self, ply):
         ply = max(0, min(len(self.moves), ply))
@@ -299,42 +343,47 @@ class App:
             self.sel, self.shapes = None, {}
             self.refresh()
 
-    def play(self, move):
+    def play(self, move, animate=True):
         if self.ply < len(self.moves):  # moving from an earlier position replaces the rest of the game
             del self.moves[self.ply:]
         self.moves.append(move)
         self.ply = len(self.moves)
         self.sel, self.shapes = None, {}
         self.save()
-        self.refresh()
+        self.refresh(animate)
 
     def play_line(self, k):
-        if k in self.lines and self.can_move():
+        if k in self.lines and not self.stale and self.can_move():
             try:
                 self.play(self.cur.parse_uci(self.lines[k][2][0]))
             except (ValueError, IndexError):
                 pass
 
-    def refresh(self):
-        """The viewed position changed: restart the engines and redraw."""
+    def refresh(self, animate=True):
+        """The viewed position changed: restart the engines, animate and redraw."""
         self.cur = self.start.copy(stack=False)
         for m in self.moves[:self.ply]:
             self.cur.push(m)
-        self.lines, self.depth = {}, 0
-        if self.show.get() and not self.cur.is_game_over():
+        if self.analysing() and not self.cur.is_game_over():
             self.ana.go(self.start, self.moves[:self.ply], "go infinite")
+            self.stale = True  # keep showing the old lines, dimmed, until the new ones arrive
         else:
             self.ana.send("stop")
-        if self.at_end() and not self.human_turn() and not self.cur.is_game_over(claim_draw=True):
+            self.lines, self.stale, self.depth = {}, False, 0
+        if self.mode == "play" and self.at_end() and not self.human_turn() and not self.cur.is_game_over(claim_draw=True):
             self.opp.go(self.start, self.moves, "go movetime 1000", f"setoption name UCI_Elo value {self.elo.get()}")
-            self.opp_asked = len(self.moves)
+            self.opp_asked, self.opp_time = len(self.moves), time.monotonic()
+        if animate and self.shown is not None:
+            self.start_anim(self.shown, self.cur.piece_map())
+        else:
+            self.stop_anim()
+        self.shown = self.cur.piece_map()
         self.update_movelist()
         self.update_panel()
         self.schedule_render()
 
     # ------------------------------------------------------------------ engine output
     def poll(self):
-        changed = False
         while not self.q.empty():
             who, t = self.q.get_nowait()
             if not t:
@@ -347,21 +396,32 @@ class App:
                     kind, val = t[i + 1], int(t[i + 2])
                     if self.cur.turn == chess.BLACK:
                         val = -val  # engine scores are from the side to move; show White's view
-                    self.lines[k] = (kind, val, t[t.index("pv") + 1:])
+                    if self.stale:
+                        self.lines, self.stale = {}, False
+                    pv = t[t.index("pv") + 1:]
+                    self.lines[k] = (kind, val, pv, self.san_line(self.cur, pv))
                     self.depth = int(t[t.index("depth") + 1])
-                    changed = True
+                    self.panel_dirty = True
             elif t[0] == "bestmove":
                 self.opp.done += 1
                 if self.opp.done == self.opp.sent and len(t) > 1 and t[1] != "0000":
-                    self.root.after(250, self.engine_move, t[1], self.opp.sent)
-        if changed:
-            self.update_panel()
-            self.schedule_render()
+                    # a short natural pause, even for instant book moves
+                    wait = max(150, int(600 - (time.monotonic() - self.opp_time) * 1000))
+                    self.root.after(wait, self.engine_move, t[1], self.opp.sent)
         self.root.after(30, self.poll)
+
+    def panel_tick(self):
+        """Engine lines and arrows refresh at a steady pace instead of on every engine message."""
+        if getattr(self, "panel_dirty", False):
+            self.panel_dirty = False
+            self.update_panel()
+            if self.engine_arrows() != self._arrows:
+                self.schedule_render()
+        self.root.after(PANEL_MS, self.panel_tick)
 
     def engine_move(self, uci, token):
         """Apply the opponent's move if nothing changed since it was asked."""
-        if token != self.opp.sent or len(self.moves) != self.opp_asked:
+        if self.mode != "play" or token != self.opp.sent or len(self.moves) != self.opp_asked:
             return
         b = self.start.copy(stack=False)
         for m in self.moves:
@@ -378,7 +438,7 @@ class App:
             self.ply = len(self.moves)
             self.sel = None
         self.save()
-        self.refresh()
+        self.refresh(animate=follow)
 
     # ------------------------------------------------------------------ side panel
     def san_line(self, board, ucis, limit=10):
@@ -397,40 +457,63 @@ class App:
         return " ".join(out)
 
     def update_panel(self):
-        show = self.show.get()
-        best = self.lines.get(1)
-        self.eval_lbl.config(text=fmt_score(best[0], best[1]) if show and best else "")
-        self.depth_lbl.config(text=f"Kestrel\ndepth {self.depth}" if show and self.depth else "")
+        show = self.analysing()
+        best = self.lines.get(1) if show else None
+        dim = MUTED if self.stale else BRIGHT
+        self.eval_lbl.config(text=fmt_score(best[0], best[1]) if best else "", fg=dim)
+        self.depth_lbl.config(text=f"Kestrel\ndepth {self.depth}" if best and self.depth else "")
         for k, (pill, txt) in enumerate(self.line_lbls, 1):
             line = self.lines.get(k) if show else None
             if line:
                 white_better = line[1] >= 0
-                pill.config(text=fmt_score(line[0], line[1]), bg="#e8e6e3" if white_better else "#111",
-                            fg="#111" if white_better else "#e8e6e3")
-                txt.config(text=self.san_line(self.cur, line[2]))
+                light, dark = ("#9a9894", "#3a3836") if self.stale else ("#e8e6e3", "#111")
+                pill.config(text=fmt_score(line[0], line[1]), bg=light if white_better else dark,
+                            fg=dark if white_better else light)
+                txt.config(text=line[3], fg=MUTED if self.stale else TEXT)
             else:
                 pill.config(text="", bg=PANEL2)
                 txt.config(text="")
-        self.bar.delete("all")
-        h = self.S * 8
-        if show and best:
-            w = win_percent(best[0], best[1]) / 100
-            if self.flip:
-                w = 1 - w
-            top, bottom = ("#fff", "#403d39") if self.flip else ("#403d39", "#fff")
-            self.bar.create_rectangle(0, 0, 14, h, fill=top, outline="")
-            self.bar.create_rectangle(0, h * (1 - w), 14, h, fill=bottom, outline="")
-            self.bar.create_line(0, h / 2, 14, h / 2, fill="#d85000")
+        if best and not self.stale:
+            self.bar_target = win_percent(best[0], best[1])
+        self.draw_bar()
+        self.status.config(text=self.state_text())
+
+    def state_text(self):
         b = self.cur
         if b.is_game_over(claim_draw=True):
             o = b.outcome(claim_draw=True)
             reason = o.termination.name.replace("_", " ").capitalize()
-            text = f"{reason} — " + ("draw" if o.winner is None else ("White wins" if o.winner else "Black wins"))
-        elif not self.human_turn():
-            text = "Kestrel is thinking…" if self.at_end() else "Kestrel to move"
-        else:
-            text = ("White" if b.turn else "Black") + " to move" + (" — check" if b.is_check() else "")
-        self.status.config(text=text)
+            if o.winner is None:
+                return f"{reason} — draw"
+            if self.mode == "play":
+                return f"{reason} — " + ("you win!" if o.winner == self.you() else "Kestrel wins")
+            return f"{reason} — " + ("White wins" if o.winner else "Black wins")
+        check = " — check" if b.is_check() else ""
+        if self.mode == "play":
+            if not self.human_turn():
+                return ("Kestrel is thinking…" if self.at_end() else "Kestrel to move") + check
+            return "Your move" + check
+        return ("White" if b.turn else "Black") + " to move" + check
+
+    def bar_tick(self):
+        """Eases the eval bar toward its target."""
+        if abs(self.bar_target - self.bar_value) > 0.05:
+            self.bar_value += (self.bar_target - self.bar_value) * 0.18
+            self.draw_bar()
+        self.root.after(16, self.bar_tick)
+
+    def draw_bar(self):
+        self.bar.delete("all")
+        if not self.analysing():
+            return
+        h = self.S * 8
+        w = self.bar_value / 100
+        if self.flip:
+            w = 1 - w
+        top, bottom = ("#fff", "#403d39") if self.flip else ("#403d39", "#fff")
+        self.bar.create_rectangle(0, 0, 14, h, fill=top, outline="")
+        self.bar.create_rectangle(0, h * (1 - w), 14, h, fill=bottom, outline="")
+        self.bar.create_line(0, h / 2, 14, h / 2, fill="#d85000")
 
     def update_movelist(self):
         t = self.movelist
@@ -447,8 +530,10 @@ class App:
                 t.insert("end", f"{b.fullmove_number}.", "num")
             tag = f"m{i}"
             t.insert("end", "\t")
-            t.insert("end", b.san(m), (tag, "cur") if i == self.ply - 1 else (tag,))
+            t.insert("end", f" {b.san(m)} ", (tag, "cur") if i == self.ply - 1 else (tag,))
             t.tag_bind(tag, "<Button-1>", lambda e, p=i + 1: self.go_to(p))
+            t.tag_bind(tag, "<Enter>", lambda e, tg=tag: self.hover(tg))
+            t.tag_bind(tag, "<Leave>", lambda e: self.hover(None))
             b.push(m)
         t.config(state="disabled")
         if self.ply:
@@ -461,11 +546,65 @@ class App:
             name = self.openings.get(b.epd(), name)
         self.opening_lbl.config(text=name)
 
+    def hover(self, tag):
+        t = self.movelist
+        t.tag_remove("hover", "1.0", "end")
+        if tag:
+            t.tag_add("hover", f"{tag}.first", f"{tag}.last")
+        t.config(cursor="hand2" if tag else "arrow")
+
+    # ------------------------------------------------------------------ animation
+    def start_anim(self, old, new):
+        """Slide every piece that moved between two positions (one move or a jump in the move list)."""
+        self.stop_anim()
+        gone = {s: p for s, p in old.items() if new.get(s) != p}
+        slides = []
+        for s, p in new.items():
+            if old.get(s) == p:
+                continue
+            sources = [g for g, q in gone.items() if q == p]
+            if sources:
+                g = min(sources, key=lambda c: chess.square_distance(c, s))
+                del gone[g]
+                slides.append((g, s, p))
+        if not slides:
+            return
+        if self._base_key != (self.S, self.flip):
+            self.build_base()
+        items = [(self.cv.create_image(*self.sq_center(g), image=self.piece_photos[p.symbol()]), g, s)
+                 for g, s, p in slides]
+        self.anim = {"t0": time.monotonic(), "items": items, "hide": {s for _, s, _ in slides}, "after": None}
+        self.anim_tick()
+
+    def anim_tick(self):
+        a = self.anim
+        if not a:
+            return
+        t = min(1.0, (time.monotonic() - a["t0"]) * 1000 / ANIM_MS)
+        e = 1 - (1 - t) ** 3  # ease-out
+        for item, g, s in a["items"]:
+            (x1, y1), (x2, y2) = self.sq_center(g), self.sq_center(s)
+            self.cv.coords(item, x1 + (x2 - x1) * e, y1 + (y2 - y1) * e)
+        if t < 1:
+            a["after"] = self.root.after(8, self.anim_tick)
+        else:
+            self.stop_anim()
+            self.schedule_render()
+
+    def stop_anim(self):
+        if self.anim:
+            if self.anim["after"]:
+                self.root.after_cancel(self.anim["after"])
+            for item, _, _ in self.anim["items"]:
+                self.cv.delete(item)
+            self.anim = None
+
     # ------------------------------------------------------------------ board drawing
     def resize(self, w, h):
         S = max(30, min(w, h) // 8)
         if S != self.S or self._base_key is None:
             self.S = S
+            self.stop_anim()
             self.schedule_render()
             self.update_panel()
 
@@ -474,6 +613,10 @@ class App:
         if self.flip:
             return (7 - f) * self.S, r * self.S
         return f * self.S, (7 - r) * self.S
+
+    def sq_center(self, sq):
+        x, y = self.sq_xy(sq)
+        return x + self.S / 2, y + self.S / 2
 
     def sq_at(self, x, y):
         c, r = int(x // self.S), int(y // self.S)
@@ -498,6 +641,7 @@ class App:
                        anchor="rd")
         self.base = base
         self.pieces = {k: v.resize((S, S), Image.LANCZOS) for k, v in self.piece_src.items()}
+        self.piece_photos = {k: ImageTk.PhotoImage(v) for k, v in self.pieces.items()}
         g = Image.radial_gradient("L").resize((S, S))
         alpha = g.point(lambda v: 255 if v < 64 else max(0, int(255 * (228 - v) / 164)))
         self.check_img = Image.new("RGBA", (S, S), (230, 0, 0, 255))
@@ -514,8 +658,8 @@ class App:
         k = S * SS
 
         def center(sq):
-            x, y = self.sq_xy(sq)
-            return (x + S / 2) * SS, (y + S / 2) * SS
+            x, y = self.sq_center(sq)
+            return x * SS, y * SS
 
         def arrow(a, b, color, width):
             (x1, y1), (x2, y2) = center(a), center(b)
@@ -554,6 +698,12 @@ class App:
         self._layer_key = key
         return self.layer
 
+    def engine_arrows(self):
+        if not self.analysing() or self.stale:
+            return ()
+        return tuple((chess.parse_square(l[2][0][:2]), chess.parse_square(l[2][0][2:4]))
+                     for _, l in sorted(self.lines.items()) if l[2])
+
     def schedule_render(self):
         if not self._render_pending:
             self._render_pending = True
@@ -578,24 +728,22 @@ class App:
         img.alpha_composite(overlay)
         if b.is_check():
             img.alpha_composite(self.check_img, dest=self.sq_xy(b.king(b.turn)))
-        drag_from = self.drag[0] if self.drag else None
+        hidden = set(self.anim["hide"]) if self.anim else set()
+        if self.drag:
+            hidden.add(self.drag[0])
         for sq, p in b.piece_map().items():
-            if sq != drag_from:
+            if sq not in hidden:
                 img.alpha_composite(self.pieces[p.symbol()], dest=self.sq_xy(sq))
         hints = ()
         if self.sel is not None:
             hints = tuple(sorted({(m.to_square, b.piece_at(m.to_square) is not None or b.is_en_passant(m))
                                   for m in b.legal_moves if m.from_square == self.sel}))
-        engine = ()
-        if self.show.get():
-            engine = tuple((chess.parse_square(l[2][0][:2]), chess.parse_square(l[2][0][2:4]))
-                           for _, l in sorted(self.lines.items()) if l[2])
-        key = (S, self.flip, hints, self.sel, engine, tuple(sorted(self.shapes.items())))
+        self._arrows = self.engine_arrows()
+        key = (S, self.flip, hints, self.sel, self._arrows, tuple(sorted(self.shapes.items())))
         img.alpha_composite(self.shape_layer(key))
         self.photo = ImageTk.PhotoImage(img)
         self.cv.itemconfig(self.img_id, image=self.photo)
-        if self.drag:
-            self.cv.tag_raise(self.drag[2])
+        self.cv.tag_lower(self.img_id)
 
     # ------------------------------------------------------------------ mouse
     def can_move(self):
@@ -607,44 +755,45 @@ class App:
         if sq is None or not self.can_move():
             self.sel = None
             return self.schedule_render()
-        if self.sel is not None and self.try_move(self.sel, sq):
+        if self.sel is not None and self.sel != sq and self.try_move(self.sel, sq, animate=True):
             return
         p = self.cur.piece_at(sq)
         if p and p.color == self.cur.turn:
+            self.stop_anim()
             self.sel = sq
-            self.drag_photo = ImageTk.PhotoImage(self.pieces[p.symbol()])
-            item = self.cv.create_image(e.x, e.y, image=self.drag_photo)
-            self.drag = (sq, self.drag_photo, item)
+            item = self.cv.create_image(e.x, e.y, image=self.piece_photos[p.symbol()])
+            self.drag = (sq, item, e.x, e.y)
         else:
             self.sel = None
         self.schedule_render()
 
     def on_motion(self, e):
         if self.drag:
-            self.cv.coords(self.drag[2], e.x, e.y)
+            self.cv.coords(self.drag[1], e.x, e.y)
+            self.cv.tag_raise(self.drag[1])
 
     def on_release(self, e):
         if not self.drag:
             return
-        frm, _, item = self.drag
+        frm, item, x0, y0 = self.drag
         self.cv.delete(item)
         self.drag = None
         to = self.sq_at(e.x, e.y)
-        if to is not None and to != frm and self.try_move(frm, to):
+        if to is not None and to != frm and self.try_move(frm, to, animate=False):  # dropped: no slide
             return
-        self.schedule_render()
+        self.schedule_render()  # dropped back on its square: stays selected for click-to-move
 
-    def try_move(self, frm, to):
+    def try_move(self, frm, to, animate):
         options = [m for m in self.cur.legal_moves if m.from_square == frm and m.to_square == to]
         if not options:
             return False
         if len(options) == 1:
-            self.play(options[0])
+            self.play(options[0], animate)
             return True
         menu = tk.Menu(self.root, tearoff=0, bg=PANEL2, fg=BRIGHT, font=("DejaVu Sans", 12))
         for piece, name in ((chess.QUEEN, "♛ Queen"), (chess.KNIGHT, "♞ Knight"), (chess.ROOK, "♜ Rook"),
                             (chess.BISHOP, "♝ Bishop")):
-            menu.add_command(label=name, command=lambda pc=piece: self.play(chess.Move(frm, to, promotion=pc)))
+            menu.add_command(label=name, command=lambda pc=piece: self.play(chess.Move(frm, to, promotion=pc), False))
         x, y = self.sq_xy(to)
         menu.tk_popup(self.cv.winfo_rootx() + x + self.S // 2, self.cv.winfo_rooty() + y + self.S // 2)
         return True
@@ -672,12 +821,16 @@ class App:
         for m in self.moves:
             b.push(m)
         g = chess.pgn.Game.from_board(b)
-        mode, elo = self.mode.get(), self.elo.get()
-        g.headers["Event"] = "Kestrel analysis" if mode == "analysis" else "Game vs Kestrel"
+        elo = self.elo.get()
+        g.headers["Event"] = "Game vs Kestrel" if self.mode == "play" else "Kestrel analysis"
         g.headers["Site"] = "Kestrel"
         g.headers["Date"] = datetime.date.today().strftime("%Y.%m.%d")
-        g.headers["White"] = "You" if mode == "white" else f"Kestrel ({elo})" if mode == "black" else "?"
-        g.headers["Black"] = "You" if mode == "black" else f"Kestrel ({elo})" if mode == "white" else "?"
+        if self.mode == "play":
+            you_white = self.you() == chess.WHITE
+            g.headers["White"] = "You" if you_white else f"Kestrel ({elo})"
+            g.headers["Black"] = f"Kestrel ({elo})" if you_white else "You"
+        else:
+            g.headers["White"] = g.headers["Black"] = "?"
         g.headers["Result"] = b.result(claim_draw=True)
         return str(g)
 
@@ -695,7 +848,7 @@ class App:
             self.status.config(text=f"Could not save game: {err.strerror}")
 
     def load_pgn_text(self, text, path=None):
-        """Load a PGN or FEN. Returns an error message, or None on success."""
+        """Load a PGN or FEN into Analysis mode. Returns an error message, or None on success."""
         text = text.strip()
         if not text:
             return "Nothing to import."
@@ -704,7 +857,7 @@ class App:
         except ValueError:
             board = None
         if board is not None:
-            self.mode.set("analysis")
+            self.mode = "analysis"
             self.new_game(start=board, path=path)
             return None
         game = chess.pgn.read_game(io.StringIO(text))
@@ -715,7 +868,7 @@ class App:
         moves = list(game.mainline_moves())
         if not moves and "FEN" not in game.headers:
             return "No moves found in that PGN."
-        self.mode.set("analysis")
+        self.mode = "analysis"
         self.new_game(start=game.board(), moves=moves, path=path)
         if path is None:
             self.save()
@@ -753,8 +906,7 @@ class App:
                     txt.insert("1.0", f.read())
 
         for text, cmd in (("Import", load), ("Open file…", open_file), ("Cancel", top.destroy)):
-            tk.Button(row, text=text, command=cmd, bg=PANEL2, fg=TEXT, relief="flat", bd=0, padx=12, pady=6,
-                      activebackground="#3d3a37", font=FONT).pack(side="left", padx=(0, 4))
+            self.button(row, text, cmd, padx=12).pack(side="left", padx=(0, 4))
         txt.focus_set()
 
     def export_menu(self):
@@ -817,8 +969,7 @@ class App:
 
         lb.bind("<Double-Button-1>", open_game)
         for text, cmd in (("Open", open_game), ("Delete", delete), ("Close", top.destroy)):
-            tk.Button(row, text=text, command=cmd, bg=PANEL2, fg=TEXT, relief="flat", bd=0, padx=12, pady=6,
-                      activebackground="#3d3a37", font=FONT).pack(side="left", padx=(0, 4))
+            self.button(row, text, cmd, padx=12).pack(side="left", padx=(0, 4))
 
     def quit(self):
         for e in (self.ana, self.opp):
