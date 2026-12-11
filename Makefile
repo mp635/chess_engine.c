@@ -23,7 +23,7 @@ install: kestrel
 	install -d $(APPDIR)/pieces $(APPDIR)/book $(APPDIR)/assets $(PREFIX)/bin $(PREFIX)/share/applications
 	install -m 755 kestrel gui.py $(APPDIR)/
 	install -m 644 VERSION CREDITS.txt LICENSE $(APPDIR)/
-	install -m 644 pieces/*.png pieces/LICENSE $(APPDIR)/pieces/
+	for d in pieces/*/; do install -d $(APPDIR)/$$d && install -m 644 $$d*.png $$d/LICENSE $(APPDIR)/$$d; done
 	install -m 644 assets/kestrel-*.png $(APPDIR)/assets/
 	for f in book/book.bin book/openings.tsv; do [ ! -f $$f ] || install -m 644 $$f $(APPDIR)/book/; done
 	printf '#!/bin/sh\nexec python3 "%s/gui.py" "$$@"\n' "$(APPDIR)" > $(PREFIX)/bin/kestrel-chess
@@ -47,3 +47,4 @@ clean:
 	rm -f kestrel
 
 .PHONY: test book install uninstall dist clean
+
