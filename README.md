@@ -29,7 +29,26 @@ analyze games — eval bar, best-move arrows, top engine lines and the Lichess o
 - Opening book built from the Lichess opening database, weighted toward sound, popular lines
 - Speaks the standard **UCI** protocol, so it also works in other chess apps (En Croissant, Arena, Cute Chess…)
 
-## Install (Arch Linux)
+## Download and install
+
+Get the package for your system from the **[latest release](https://github.com/mp635/chess_engine.c/releases/latest)**.
+Nothing else needs installing — Python and every library are bundled.
+
+| System | File | How |
+|---|---|---|
+| **Windows 10/11** | `Kestrel-…-windows-x64-setup.exe` | Run it. Kestrel appears in the Start Menu (and on the desktop if you tick the box). |
+| **macOS** (Apple Silicon or Intel) | `Kestrel-…-macos-arm64.dmg` / `…-x86_64.dmg` | Open the dmg and drag Kestrel to Applications. The first time, right-click it → **Open** (the app is not yet signed by Apple). |
+| **Arch Linux** | `kestrel-chess-…-x86_64.pkg.tar.zst` | `sudo pacman -U kestrel-chess-*.pkg.tar.zst`, then open **Kestrel** from your launcher. |
+| **Any Linux** | `Kestrel-…-x86_64.AppImage` | Make it executable (file properties, or `chmod +x`) and double-click it. It offers to add itself to your applications menu, so you can then find it by name (works with rofi, wofi, fuzzel on Hyprland too). |
+
+Windows may show "Windows protected your PC" because the installer is not code-signed: click
+*More info* → *Run anyway*. See [packaging/README.md](packaging/README.md) for where settings, saved games and
+logs are kept, how uninstalling works, and known limitations.
+
+**Uninstall:** Windows *Settings → Apps → Kestrel → Uninstall*; macOS drag Kestrel from Applications to the
+Bin; Arch `sudo pacman -R kestrel-chess`; AppImage delete the file. Your saved games are kept.
+
+## Build from source (Arch Linux)
 
 ```bash
 sudo pacman -S --needed base-devel git python tk python-pillow
@@ -40,18 +59,9 @@ make install
 ```
 
 `python-chess` is not in Arch's official repos: install it with pip as above, or from the AUR (`yay -S python-chess`).
-
-## Start
-
-Open **Kestrel Chess** from your app menu, or run:
-
-```bash
-kestrel-chess
-```
-
-If that command is not found, `~/.local/bin` is not on your PATH; run `python3 ~/.local/lib/kestrel/gui.py` instead.
-To update later: `git pull && make install`. To remove: `make uninstall` (your saved games stay in
-`~/.local/share/kestrel/games`).
+Open **Kestrel** from your app menu, or run `kestrel-chess`. If that command is not found, `~/.local/bin` is not
+on your PATH. To update: `git pull && make install`. To remove: `make uninstall`.
+To build the standalone packages yourself: `make dist` (see [packaging/README.md](packaging/README.md)).
 
 ## Use the engine on its own
 
@@ -91,6 +101,9 @@ Runs the move-generator checks (perft), a mate-finding check, and the opening-bo
 | `gui.py` | The desktop app |
 | `book/` | Opening book: Lichess source data, build script, book file, tests |
 | `pieces/` | Piece images |
+| `assets/` | App icon (SVG source and exported sizes) |
+| `packaging/` | Standalone app builds: PyInstaller spec, Windows installer, Arch PKGBUILD |
+| `.github/workflows/` | CI: builds, installs and tests the app on Linux, Windows and macOS; publishes releases |
 | `Makefile` | Build, test, install |
 
 ## Roadmap
@@ -104,3 +117,9 @@ Runs the move-generator checks (perft), a mate-finding check, and the opening-bo
 - Opening data: [Lichess opening database](https://github.com/lichess-org/chess-openings) (CC0)
 - Piece images: "cburnett" set by Colin M.L. Burnett, GPLv2+ (see `pieces/LICENSE`)
 - Evaluation tables: PeSTO by Ronald Friederich
+- Full list, including bundled libraries: [CREDITS.txt](CREDITS.txt)
+
+## Licence
+
+GPL-3.0-or-later (see [LICENSE](LICENSE)). The packaged app bundles python-chess, which is GPLv3, so the
+packages have to be distributed under GPLv3-compatible terms.
