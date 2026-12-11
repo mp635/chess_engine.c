@@ -1,0 +1,180 @@
+# Builds, installs and smoke-tests the standalone app on Linux, Windows and macOS.
+# Pushing a tag like v1.1.0 also publishes the packages as a GitHub Release.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  PY_DEPS: pyinstaller==6.22.3 pillow chess
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04  # oldest supported glibc, so the build runs on older and newer distros
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}" }
+      - run: sudo apt-get update && sudo apt-get install -y xvfb
+      - run: pip install $PY_DEPS
+      - name: Engine and book tests
+        run: make test
+      - name: Build AppImage and tarball
+        run: python packaging/build.py
+      - name: Self-test the AppImage
+        run: APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a ./dist/Kestrel-*.AppImage --selftest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/*.AppImage
+            dist/*.tar.gz
+
+  linux-clean:
+    # a minimal Debian with no Python or compiler: proves the AppImage brings everything it needs
+    needs: linux
+    runs-on: ubuntu-latest
+    container: debian:stable-slim
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: linux }
+      # fontconfig and a font are part of every desktop install; Python and compilers are not
+      - run: apt-get update && apt-get install -y --no-install-recommends xvfb xauth fontconfig fonts-dejavu-core
+      - run: "! command -v python3 && ! command -v cc && echo 'no python, no compiler'"
+      - run: |
+          chmod +x Kestrel-*.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a ./Kestrel-*.AppImage --selftest
+
+  arch:
+    needs: linux
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: linux, path: dist }
+      - run: pacman -Syu --noconfirm --needed base-devel xorg-server-xvfb libx11 libxft fontconfig ttf-dejavu
+      - name: Build package
+        run: |
+          v=$(cat VERSION)
+          mkdir pkg && cp packaging/arch/PKGBUILD dist/Kestrel-$v-linux-x86_64.tar.gz pkg/
+          sum=$(sha256sum pkg/Kestrel-$v-linux-x86_64.tar.gz | cut -d' ' -f1)
+          sed -i "s/^pkgver=.*/pkgver=$v/; s/^sha256sums=.*/sha256sums=('$sum')/" pkg/PKGBUILD
+          useradd -m builder && chown -R builder pkg
+          su builder -c "cd pkg && makepkg --noconfirm"
+      - name: Install, launch, uninstall
+        run: |
+          pacman -U --noconfirm pkg/kestrel-chess-*.pkg.tar.zst
+          test -f /usr/share/applications/kestrel.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/kestrel.png
+          xvfb-run -a kestrel-chess --selftest
+          pacman -R --noconfirm kestrel-chess
+          test ! -e /opt/kestrel && test ! -e /usr/share/applications/kestrel.desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: |
+            pkg/*.pkg.tar.zst
+            pkg/PKGBUILD
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}" }
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with: { msystem: UCRT64, install: mingw-w64-ucrt-x86_64-gcc, path-type: inherit }
+      - name: Put MinGW gcc on PATH
+        shell: pwsh
+        run: echo "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" >> $env:GITHUB_PATH
+      - name: Install Inno Setup if missing
+        shell: pwsh
+        run: if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - run: pip install ${{ env.PY_DEPS }}
+      - name: Build installer
+        run: python packaging/build.py
+      - name: Show build output and any Defender detections
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem dist\Kestrel | Format-Table Name, Length
+          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, AntivirusEnabled
+          Get-MpThreatDetection | Format-List
+          Get-MpThreat | Format-List
+      - name: GUI executable has no console window
+        run: |
+          python -c "import struct,sys; d=open('dist/Kestrel/Kestrel.exe','rb').read(); o=struct.unpack_from('<I',d,0x3c)[0]; s=struct.unpack_from('<H',d,o+24+68)[0]; print('PE subsystem',s); sys.exit(s!=2)"
+      - name: Install, launch, reinstall, uninstall
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem dist\Kestrel-*-setup.exe).FullName
+          Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/CURRENTUSER','/TASKS=desktopicon' -Wait
+          $app = "$env:LOCALAPPDATA\Programs\Kestrel"
+          if (-not (Test-Path "$app\Kestrel.exe")) { throw "not installed" }
+          $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Kestrel.lnk"
+          if (-not (Test-Path $menu)) { throw "no Start Menu entry" }
+          if (-not (Test-Path "$([Environment]::GetFolderPath('Desktop'))\Kestrel.lnk")) { throw "no desktop shortcut" }
+          $p = Start-Process "$app\Kestrel.exe" -ArgumentList '--selftest' -Wait -PassThru
+          Get-Content "$env:LOCALAPPDATA\Kestrel\Logs\selftest.json"
+          if ($p.ExitCode -ne 0) { throw "selftest failed" }
+          # reinstalling over an existing install is the update path
+          Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/CURRENTUSER' -Wait
+          $p = Start-Process "$app\Kestrel.exe" -ArgumentList '--selftest' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "selftest after update failed" }
+          Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait
+          Start-Sleep 3
+          if (Test-Path "$app\Kestrel.exe") { throw "uninstall left files" }
+          if (Test-Path $menu) { throw "uninstall left the Start Menu entry" }
+          "install, launch, update and uninstall OK"
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist/*-setup.exe }
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]  # Apple Silicon, Intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}" }
+      - run: pip install $PY_DEPS
+      - name: Build .app and .dmg
+        run: python packaging/build.py
+      - name: Install from the dmg, launch, uninstall
+        run: |
+          hdiutil attach dist/Kestrel-*.dmg -mountpoint /Volumes/Kestrel
+          cp -R /Volumes/Kestrel/Kestrel.app /Applications/
+          hdiutil detach /Volumes/Kestrel
+          plutil -p /Applications/Kestrel.app/Contents/Info.plist | grep -E "CFBundle(Name|ShortVersionString|Identifier)"
+          lipo -archs /Applications/Kestrel.app/Contents/MacOS/Kestrel
+          /Applications/Kestrel.app/Contents/MacOS/Kestrel --selftest
+          rm -rf /Applications/Kestrel.app
+      - uses: actions/upload-artifact@v4
+        with: { name: "macos-${{ matrix.os }}", path: dist/*.dmg }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-clean, arch, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - run: ls -la out
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --title "Kestrel ${GITHUB_REF_NAME#v}" --generate-notes
