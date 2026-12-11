@@ -763,6 +763,7 @@ static int book_pick(int verbose) {
 
 static int opt_multipv = 1, opt_limit = 0, opt_elo = 1500, opt_hash = 16;
 static int go_depth, go_infinite;
+static int quiet; /* bench: no info/bestmove output */
 static pthread_t search_thread;
 static int searching;
 
@@ -822,6 +823,7 @@ static void *think(void *arg) {
             res_score[k] = score;
             have_result = 1;
             int64_t ms = now_ms() - start_ms;
+            if (quiet) continue;
             printf("info depth %d seldepth %d multipv %d ", depth, seldepth, k + 1);
             print_score(score);
             printf(" nodes %lld nps %lld time %lld pv", (long long)nodes, (long long)(ms ? nodes * 1000 / ms : nodes), (long long)ms);
@@ -852,7 +854,7 @@ static void *think(void *arg) {
     }
     char buf[6];
     move_str(best, buf);
-    printf("bestmove %s\n", buf);
+    if (!quiet) printf("bestmove %s\n", buf);
     fflush(stdout);
     return NULL;
 }
@@ -902,6 +904,46 @@ static uint64_t perft(int depth) {
         unmake_move();
     }
     return total;
+}
+
+/* Fixed-depth search of a position set: the node count is a signature of search behaviour,
+   nodes/second measures speed. Usage: "bench [depth]" (default 9). */
+static const char *bench_fens[] = {
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+    "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+    "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+    "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+    "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+    "r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R3KB1R w KQ - 0 9",
+    "2r3k1/pp3ppp/2n1p3/3p4/3P4/2PB1N2/P4PPP/R5K1 w - - 0 20",
+    "8/8/1p2k1p1/3p3p/1p1P1P1P/1P2K1P1/8/8 w - - 0 1",
+    "r1b2rk1/2q1bppp/p2p1n2/np2p3/3PP3/5N1P/PPB2PP1/RNBQR1K1 w - - 0 12",
+    "4rrk1/pp1n3p/3q2pQ/2p1pb2/2PP4/2P3N1/P2B2PP/4RRK1 b - - 7 19",
+    "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/3P1N2/PPP2PPP/RNBQK2R w KQkq - 0 5",
+};
+
+static void *think(void *arg);
+
+static void cmd_bench(int depth) {
+    int saved[3] = {opt_ownbook, opt_multipv, opt_limit};
+    opt_ownbook = 0; opt_multipv = 1; opt_limit = 0; quiet = 1;
+    uint64_t total = 0;
+    int64_t t0 = now_ms();
+    for (size_t i = 0; i < sizeof bench_fens / sizeof *bench_fens; i++) {
+        set_fen(bench_fens[i]);
+        tt_clear();
+        memset(history, 0, sizeof history);
+        go_depth = depth; go_infinite = 0; time_limit_ms = 0; node_limit = 0; stop_flag = 0;
+        start_ms = now_ms();
+        think(NULL);
+        total += (uint64_t)nodes;
+    }
+    int64_t ms = now_ms() - t0;
+    quiet = 0; opt_ownbook = saved[0]; opt_multipv = saved[1]; opt_limit = saved[2];
+    printf("Nodes searched: %llu\nNodes/second: %lld\nTime (ms): %lld\n", (unsigned long long)total,
+           (long long)(ms ? (int64_t)total * 1000 / ms : 0), (long long)ms);
+    fflush(stdout);
 }
 
 static void cmd_perft(int depth) {
@@ -980,7 +1022,7 @@ static void cmd_setoption(const char *line) {
     else if (!strncmp(name, "Hash", 4)) { opt_hash = atoi(value); if (opt_hash < 1) opt_hash = 1; if (opt_hash > 1024) opt_hash = 1024; tt_alloc(opt_hash); }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     init_tables();
     struct timespec ts; /* seeded after the Zobrist keys so hashes stay fixed; ns + pid so engines started together differ */
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -989,6 +1031,10 @@ int main(void) {
     if (!rng_state) rng_state = 1;
     tt_alloc(opt_hash);
     set_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+    if (argc > 1 && !strcmp(argv[1], "bench")) { /* "kestrel bench [depth]" for testing tools */
+        cmd_bench(argc > 2 ? atoi(argv[2]) : 9);
+        return 0;
+    }
     char line[16384];
     while (fgets(line, sizeof line, stdin)) {
         line[strcspn(line, "\r\n")] = 0;
@@ -1009,6 +1055,7 @@ int main(void) {
         else if (!strncmp(line, "go", 2)) { stop_search(); cmd_go(line); }
         else if (!strcmp(line, "stop")) stop_search();
         else if (!strcmp(line, "book")) { stop_search(); book_pick(1); fflush(stdout); }
+        else if (!strncmp(line, "bench", 5)) { stop_search(); cmd_bench(atoi(line + 5) > 0 ? atoi(line + 5) : 9); }
         else if (!strcmp(line, "legal")) { stop_search(); cmd_legal(); }
         else if (!strcmp(line, "d")) { stop_search(); cmd_display(); }
         else if (!strcmp(line, "quit")) { stop_search(); return 0; }
