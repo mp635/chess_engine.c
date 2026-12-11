@@ -1,52 +1,103 @@
 # A chess engine in C
 
-Kestrel: a UCI chess engine in one C file, with a desktop app to play and analyze.
+**Kestrel** is a chess engine written from scratch in C, with a desktop app to play against it or
+analyze games — eval bar, best-move arrows, top engine lines and the Lichess opening database built in.
+
+![Kestrel analyzing the Sicilian Najdorf](screenshot.png)
+
+## Features
+
+**Play and analyze**
+- Play White or Black against Kestrel at **400–2200 Elo**, or analyze freely
+- Live **eval bar**, blue **best-move arrows** and the **top 3 engine lines** (click a line to play it)
+- Shows the **opening name** of the current position (3,865 named openings)
+- Step through the game with ← → (↑/↓ jump to start/end), the mouse wheel or the buttons;
+  play a different move from any earlier position to try another line
+- **Draw on the board** like on lichess: right-click drag for arrows, right-click a square for a circle
+  (Shift = red, Ctrl/Alt = blue, Shift+Ctrl = yellow)
+- **Game history**: every game is saved automatically and can be reopened from *Games*
+- **Import / export** games as PGN or positions as FEN
+
+**The engine**
+- Legal move generation verified against standard perft test positions
+- Alpha-beta search (PVS) with transposition table, quiescence search, null move, late move reductions,
+  futility and late-move pruning, aspiration windows
+- Evaluation: piece-square tables plus mobility, king safety, pawn structure, bishop pair and rooks on open files
+- Opening book built from the Lichess opening database, weighted toward sound, popular lines
+- Speaks the standard **UCI** protocol, so it also works in other chess apps (En Croissant, Arena, Cute Chess…)
 
 ## Install (Arch Linux)
+
 ```bash
-sudo pacman -S --needed base-devel python tk python-chess python-pillow
+sudo pacman -S --needed base-devel git python tk python-pillow
+pip install --user --break-system-packages chess
+git clone https://github.com/mp635/chess_engine.c
+cd chess_engine.c
 make install
 ```
-Then open **Kestrel Chess** from your app menu (or run `kestrel-chess`). `make uninstall` removes it.
-Saved games are kept in `~/.local/share/kestrel/games` and are not touched by uninstall.
 
-## The app
-- Play White or Black against Kestrel at 400–2200 Elo, or analyze freely
-- Eval bar, blue best-move arrows and the top 3 engine lines (click a line to play its move)
-- Opening name of the current position (Lichess opening database)
-- Move list; step through the game with ← → (↑/↓ for start/end), the mouse wheel or the buttons;
-  play a different move from any earlier position to branch
-- Right-click drag to draw arrows, right-click a square to circle it
-  (Shift = red, Ctrl/Alt = blue, Shift+Ctrl = yellow)
-- Games are saved automatically; **Games** reopens them. **Import** takes a PGN or FEN; **Export**
-  copies PGN/FEN or saves a .pgn file
+`python-chess` is not in Arch's official repos: install it with pip as above, or from the AUR (`yay -S python-chess`).
 
-## The engine
-- Legal move generation verified against standard perft suites
-- Alpha-beta search (PVS) with transposition table, quiescence, null move, late move reductions,
-  futility and late-move pruning, aspiration windows
-- Evaluation: PeSTO piece-square tables plus mobility, king safety, pawn structure, bishop pair, rooks on open files
-- Opening book from the Lichess opening database (see `book/README.md`)
-- UCI options: `MultiPV`, `UCI_LimitStrength` + `UCI_Elo`, `OwnBook`, `BookFile`, `Hash`
-- Extra commands: `d` board, `legal` legal moves, `book` book entries, `go perft N`
+## Start
 
-Works with any UCI GUI too. Without the app: `make`, then e.g.
+Open **Kestrel Chess** from your app menu, or run:
+
+```bash
+kestrel-chess
 ```
+
+If that command is not found, `~/.local/bin` is not on your PATH; run `python3 ~/.local/lib/kestrel/gui.py` instead.
+To update later: `git pull && make install`. To remove: `make uninstall` (your saved games stay in
+`~/.local/share/kestrel/games`).
+
+## Use the engine on its own
+
+```bash
+make
+./kestrel
+```
+```
+uci
+setoption name MultiPV value 3
 position startpos moves e2e4 e7e5
 go movetime 2000
 ```
 
+| UCI option | What it does |
+|---|---|
+| `MultiPV` | Number of best lines to show (1–10) |
+| `UCI_LimitStrength`, `UCI_Elo` | Play at a chosen strength (400–2200) |
+| `OwnBook`, `BookFile` | Turn the opening book on/off, or use another Polyglot book |
+| `Hash` | Transposition table size in MB |
+
+Extra commands: `d` shows the board, `legal` lists legal moves, `book` lists book moves, `go perft N` counts positions.
+
 ## Tests
+
 ```bash
 make test
 ```
 
-## Notes
-- The Elo levels are estimates, not yet calibrated against rated opponents.
-- Classic Arduinos (e.g. Uno, 2 KB RAM) are too small for the engine: use the Pi for the engine and
-  the Arduino for motors and sensors.
+Runs the move-generator checks (perft), a mate-finding check, and the opening-book tests.
+
+## Project layout
+
+| Path | What it is |
+|---|---|
+| `engine.c` | The engine |
+| `gui.py` | The desktop app |
+| `book/` | Opening book: Lichess source data, build script, book file, tests |
+| `pieces/` | Piece images |
+| `Makefile` | Build, test, install |
+
+## Roadmap
+
+- Calibrate the Elo levels against rated opponents (they are estimates today)
+- Tune the evaluation on real game data
+- Run on a Raspberry Pi inside a self-moving chessboard
 
 ## Credits
+
+- Opening data: [Lichess opening database](https://github.com/lichess-org/chess-openings) (CC0)
 - Piece images: "cburnett" set by Colin M.L. Burnett, GPLv2+ (see `pieces/LICENSE`)
-- Opening book: Lichess opening database, CC0
 - Evaluation tables: PeSTO by Ronald Friederich
