@@ -17,7 +17,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
+#include <unistd.h>
+
+#include "polyglot_keys.h"
 
 #define ENGINE_NAME "Kestrel 1.0"
 #define ENGINE_AUTHOR "Kestrel authors"
@@ -55,6 +59,8 @@ static int hply;
 
 static uint64_t z_piece[16][128], z_castle[16], z_ep[128], z_side;
 static int castle_mask[128];
+static int lmr[64][64]; /* late move reductions by [depth][move number] */
+static char king_zone[239]; /* indexed by (square - king square + 119): 1 if within one step */
 
 static const int knight_d[8] = {33, 31, 18, 14, -33, -31, -18, -14};
 static const int king_d[8] = {1, -1, 16, -16, 17, 15, -17, -15};
@@ -75,6 +81,10 @@ static void init_tables(void) {
     z_side = rnd64();
     for (int s = 0; s < 128; s++) castle_mask[s] = 15;
     castle_mask[0x00] = 15 & ~2; castle_mask[0x07] = 15 & ~1; castle_mask[0x04] = 15 & ~3;
+    for (int i = 0; i < 8; i++) king_zone[king_d[i] + 119] = 1;
+    king_zone[119] = 1;
+    for (int d = 1; d < 64; d++)
+        for (int m = 1; m < 64; m++) lmr[d][m] = (int)(0.75 + log(d) * log(m) / 2.25);
     castle_mask[0x70] = 15 & ~8; castle_mask[0x77] = 15 & ~4; castle_mask[0x74] = 15 & ~12;
 }
 
@@ -365,22 +375,86 @@ static const int eg_table[6][64] = {
      -27, -11, 4, 13, 14, 4, -5, -17, -53, -34, -21, -11, -28, -14, -24, -43},
 };
 
+/* Hand-set weights (not tuned on data yet). Index by relative rank 0..7. */
+static const int passed_mg[8] = {0, 5, 10, 15, 25, 45, 70, 0};
+static const int passed_eg[8] = {0, 10, 15, 25, 45, 80, 120, 0};
+static const int mob_mg[7] = {0, 0, 4, 5, 2, 1, 0}, mob_eg[7] = {0, 0, 4, 5, 4, 2, 0};
+static const int mob_base[7] = {0, 0, 4, 6, 6, 12, 0};
+static const int attack_weight[7] = {0, 0, 2, 2, 3, 5, 0};
+
 /* Score from the side to move's point of view, in centipawns. */
 static int evaluate(void) {
-    int mg[2] = {0, 0}, eg[2] = {0, 0}, phase = 0;
+    int mg[2] = {0, 0}, eg[2] = {0, 0}, phase = 0, bishops[2] = {0, 0};
+    int pawns[2][8] = {{0}}, lo[2][8], hi[2][8]; /* pawn count, lowest and highest rank per file */
+    for (int f = 0; f < 8; f++) lo[0][f] = lo[1][f] = 8, hi[0][f] = hi[1][f] = -1;
+    for (int s = 0; s < 128; s++) {
+        if (s & 0x88) { s += 7; continue; }
+        if (TYPE(board[s]) != PAWN) continue;
+        int c = COLOR(board[s]), f = s & 7, r = s >> 4;
+        pawns[c][f]++;
+        if (r < lo[c][f]) lo[c][f] = r;
+        if (r > hi[c][f]) hi[c][f] = r;
+    }
+    int units[2] = {0, 0}, attackers[2] = {0, 0}; /* attacks on each side's king zone */
     for (int s = 0; s < 128; s++) {
         if (s & 0x88) { s += 7; continue; }
         int p = board[s];
         if (!p) continue;
-        int c = COLOR(p), t = TYPE(p) - 1, r = s >> 4, f = s & 7;
+        int c = COLOR(p), type = TYPE(p), t = type - 1, r = s >> 4, f = s & 7, them = c ^ 1;
         int idx = c == WHITE ? (7 - r) * 8 + f : r * 8 + f;
         mg[c] += mg_value[t] + mg_table[t][idx];
         eg[c] += eg_value[t] + eg_table[t][idx];
         phase += phase_inc[t];
+        if (type == PAWN) {
+            int rel = c == WHITE ? r : 7 - r, passed = 1;
+            for (int df = -1; df <= 1; df++) {
+                int ff = f + df;
+                if (ff < 0 || ff > 7) continue;
+                if (c == WHITE ? hi[BLACK][ff] > r : (lo[WHITE][ff] < 8 && lo[WHITE][ff] < r)) passed = 0;
+            }
+            if (passed) { mg[c] += passed_mg[rel]; eg[c] += passed_eg[rel]; }
+            if ((f == 0 || !pawns[c][f - 1]) && (f == 7 || !pawns[c][f + 1])) { mg[c] -= 10; eg[c] -= 10; }
+            continue;
+        }
+        if (type == KING) {
+            /* pawn shield: own pawns in front of a castled-looking king */
+            if ((c == WHITE ? r : 7 - r) <= 1)
+                for (int ff = f - 1; ff <= f + 1; ff++) {
+                    if (ff < 0 || ff > 7) continue;
+                    int ok = c == WHITE ? (lo[c][ff] > r && lo[c][ff] <= r + 2) : (hi[c][ff] < r && hi[c][ff] >= r - 2);
+                    if (!ok) mg[c] -= 18;
+                }
+            continue;
+        }
+        if (type == BISHOP) bishops[c]++;
+        if (type == ROOK) {
+            if (!pawns[c][f]) { mg[c] += pawns[them][f] ? 12 : 25; eg[c] += pawns[them][f] ? 6 : 10; }
+        }
+        /* mobility and king-zone attacks */
+        int mob = 0, hits = 0, ek = ksq[them];
+        const int *d = type == KNIGHT ? knight_d : type == BISHOP ? bishop_d : type == ROOK ? rook_d : king_d;
+        int nd = (type == KNIGHT || type == QUEEN) ? 8 : 4, slide = type != KNIGHT;
+        for (int i = 0; i < nd; i++) {
+            for (int to = s + d[i]; !(to & 0x88); to += d[i]) {
+                int q = board[to];
+                if (!q || COLOR(q) != c) mob++;
+                hits += king_zone[to - ek + 119];
+                if (q || !slide) break;
+            }
+        }
+        mg[c] += (mob - mob_base[type]) * mob_mg[type];
+        eg[c] += (mob - mob_base[type]) * mob_eg[type];
+        if (hits) { units[them] += hits * attack_weight[type]; attackers[them]++; }
+    }
+    for (int c = 0; c < 2; c++) {
+        if (bishops[c] >= 2) { mg[c] += 30; eg[c] += 50; }
+        for (int f = 0; f < 8; f++)
+            if (pawns[c][f] > 1) { mg[c] -= 10 * (pawns[c][f] - 1); eg[c] -= 20 * (pawns[c][f] - 1); }
+        if (attackers[c] >= 2) { int pen = units[c] * units[c] / 2; mg[c] -= pen > 500 ? 500 : pen; }
     }
     if (phase > 24) phase = 24;
     int mgs = mg[side] - mg[side ^ 1], egs = eg[side] - eg[side ^ 1];
-    return (mgs * phase + egs * (24 - phase)) / 24;
+    return (mgs * phase + egs * (24 - phase)) / 24 + 10; /* +10: tempo for side to move */
 }
 
 /* ---------------- transposition table ---------------- */
@@ -465,7 +539,9 @@ static int qsearch(int alpha, int beta, int ply) {
     for (int i = 0; i < n; i++) scores[i] = move_score(list[i], 0, ply);
     for (int i = 0; i < n; i++) {
         pick_next(list, scores, n, i);
-        if (!make_move(list[i])) continue;
+        int m = list[i], victim = (M_FLAGS(m) & F_EP) ? PAWN : TYPE(board[M_TO(m)]);
+        if (!M_PROMO(m) && stand + mg_value[victim - 1] + 200 < alpha) continue; /* delta pruning */
+        if (!make_move(m)) continue;
         int score = -qsearch(-beta, -alpha, ply + 1);
         unmake_move();
         if (stop_flag) return 0;
@@ -509,8 +585,8 @@ static int search(int alpha, int beta, int depth, int ply, int do_null) {
         }
     }
 
+    int ev = check ? -INF : evaluate();
     if (!is_pv && !check) {
-        int ev = evaluate();
         if (depth <= 3 && ev - 120 * depth >= beta) return ev; /* reverse futility */
         if (do_null && depth >= 3 && ev >= beta && has_pieces(side)) {
             make_null();
@@ -521,9 +597,11 @@ static int search(int alpha, int beta, int depth, int ply, int do_null) {
         }
     }
 
+    if (!tt_move && depth >= 4) depth--; /* no hash move: search this node a bit shallower */
+
     int list[MAXMOVES], scores[MAXMOVES], n = gen_moves(list, 0);
     for (int i = 0; i < n; i++) scores[i] = move_score(list[i], tt_move, ply);
-    int legal = 0, best = -INF, best_move = 0, old_alpha = alpha;
+    int legal = 0, quiets = 0, best = -INF, best_move = 0, old_alpha = alpha;
 
     for (int i = 0; i < n; i++) {
         pick_next(list, scores, n, i);
@@ -533,14 +611,24 @@ static int search(int alpha, int beta, int depth, int ply, int do_null) {
             for (int k = 0; k < n_excluded; k++) skip |= excluded[k] == m;
             if (skip) continue;
         }
+        int quiet = !(M_FLAGS(m) & F_CAP) && !M_PROMO(m), score;
+        if (!is_pv && !check && quiet && legal && best > -MATE_BOUND) {
+            if (depth <= 4 && quiets >= 3 + depth * depth) continue; /* late move pruning */
+            if (depth <= 3 && ev + 100 + 100 * depth <= alpha) continue; /* futility pruning */
+        }
         if (!make_move(m)) continue;
         legal++;
-        int quiet = !(M_FLAGS(m) & F_CAP) && !M_PROMO(m), score;
+        quiets += quiet;
         if (legal == 1) {
             score = -search(-beta, -alpha, depth - 1, ply + 1, 1);
         } else {
             int r = 0;
-            if (legal > 3 && depth >= 3 && quiet && !check && !in_check()) r = legal > 8 ? 2 : 1;
+            if (legal > 2 && depth >= 3 && quiet && !check && !in_check()) {
+                r = lmr[depth < 64 ? depth : 63][legal < 64 ? legal : 63] - is_pv;
+                if (m == killers[ply][0] || m == killers[ply][1]) r--;
+                if (r > depth - 2) r = depth - 2;
+                if (r < 0) r = 0;
+            }
             score = -search(-alpha - 1, -alpha, depth - 1 - r, ply + 1, 1);
             if (score > alpha && (r || score < beta)) score = -search(-beta, -alpha, depth - 1, ply + 1, 1);
         }
@@ -573,6 +661,104 @@ static int search(int alpha, int beta, int depth, int ply, int do_null) {
     return best;
 }
 
+/* ---------------- opening book (Polyglot format) ---------------- */
+
+static int opt_ownbook = 1;
+static char opt_bookfile[1024];
+static unsigned char *book; /* the whole book file: 16-byte big-endian entries sorted by key */
+static size_t book_n;
+static int book_tried;
+
+static uint64_t polyglot_key(void) {
+    uint64_t k = 0;
+    for (int s = 0; s < 128; s++) {
+        if (s & 0x88) { s += 7; continue; }
+        int p = board[s];
+        if (p) k ^= polyglot_random[64 * (2 * (TYPE(p) - 1) + (COLOR(p) == WHITE)) + 8 * (s >> 4) + (s & 7)];
+    }
+    for (int i = 0; i < 4; i++) if (castle & (1 << i)) k ^= polyglot_random[768 + i];
+    if (ep != -1) { /* only hashed when a pawn of the side to move stands next to the pawn that just moved */
+        int pushed = ep + (side == WHITE ? -16 : 16), me = PIECE(side, PAWN);
+        if ((!((pushed - 1) & 0x88) && board[pushed - 1] == me) || (!((pushed + 1) & 0x88) && board[pushed + 1] == me))
+            k ^= polyglot_random[772 + (ep & 7)];
+    }
+    if (side == WHITE) k ^= polyglot_random[780];
+    return k;
+}
+
+static uint64_t read_be(const unsigned char *p, int n) {
+    uint64_t v = 0;
+    for (int i = 0; i < n; i++) v = v << 8 | p[i];
+    return v;
+}
+
+/* Default book: book/book.bin next to the engine executable. */
+static void book_load(void) {
+    char path[1200], exe[1024];
+    free(book);
+    book = NULL;
+    book_n = 0;
+    book_tried = 1;
+    if (opt_bookfile[0]) snprintf(path, sizeof path, "%s", opt_bookfile);
+    else {
+        ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        if (n <= 0) return;
+        exe[n] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) *slash = 0;
+        snprintf(path, sizeof path, "%s/book/book.bin", exe);
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("info string no opening book at %s\n", path); return; }
+    long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    rewind(f);
+    if (size <= 0 || size % 16) { printf("info string invalid opening book %s\n", path); fclose(f); return; }
+    book = malloc((size_t)size);
+    if (!book || fread(book, 1, (size_t)size, f) != (size_t)size) {
+        printf("info string could not read opening book %s\n", path);
+        free(book);
+        book = NULL;
+    } else book_n = (size_t)size / 16;
+    fclose(f);
+}
+
+/* A weighted-random legal book move for the current position, or 0. Illegal entries are skipped. */
+static int book_pick(int verbose) {
+    uint64_t k = polyglot_key();
+    if (verbose) printf("info string book key %016llx\n", (unsigned long long)k);
+    if (!book_tried) book_load();
+    if (!book_n) return 0;
+    size_t lo = 0, hi = book_n;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (read_be(book + 16 * mid, 8) < k) lo = mid + 1;
+        else hi = mid;
+    }
+    int moves[MAXMOVES], weights[MAXMOVES], n = 0, total = 0;
+    for (size_t i = lo; i < book_n && read_be(book + 16 * i, 8) == k && n < MAXMOVES; i++) {
+        int pm = (int)read_be(book + 16 * i + 8, 2), w = (int)read_be(book + 16 * i + 10, 2);
+        int tf = pm & 7, tr = (pm >> 3) & 7, ff = (pm >> 6) & 7, fr = (pm >> 9) & 7, pr = (pm >> 12) & 7;
+        int from = fr * 16 + ff, to = tr * 16 + tf;
+        /* Polyglot writes castling as king-takes-rook */
+        if (TYPE(board[from]) == KING && ff == 4 && tr == fr && (tf == 7 || tf == 0)) to = from + (tf == 7 ? 2 : -2);
+        char s[6] = {(char)('a' + (from & 7)), (char)('1' + (from >> 4)), (char)('a' + (to & 7)), (char)('1' + (to >> 4)),
+                     pr >= 1 && pr <= 4 ? "nbrq"[pr - 1] : 0, 0};
+        int m = (from & 0x88 || to & 0x88) ? 0 : parse_move(s);
+        if (verbose) printf("info string book %s weight %d%s\n", s, w, m ? "" : " illegal-ignored");
+        if (!m || w <= 0) continue;
+        moves[n] = m;
+        weights[n++] = w;
+        total += w;
+    }
+    if (!total) return 0;
+    int r = (int)(rnd64() % (uint64_t)total);
+    for (int i = 0; i < n; i++) {
+        if (r < weights[i]) return moves[i];
+        r -= weights[i];
+    }
+    return moves[n - 1];
+}
+
 /* ---------------- UCI driver ---------------- */
 
 static int opt_multipv = 1, opt_limit = 0, opt_elo = 1500, opt_hash = 16;
@@ -588,6 +774,17 @@ static void print_score(int s) {
 
 static void *think(void *arg) {
     (void)arg;
+    /* Opening book first. Weaker levels leave the book earlier (Elo / 100 plies). */
+    if (opt_ownbook && !go_infinite && (!opt_limit || hply < opt_elo / 100)) {
+        int m = book_pick(0);
+        if (m) {
+            char buf[6];
+            move_str(m, buf);
+            printf("info string book move %s\nbestmove %s\n", buf, buf);
+            fflush(stdout);
+            return NULL;
+        }
+    }
     int res_move[MAXPV] = {0}, res_score[MAXPV] = {0};
     int list[MAXMOVES], n = gen_moves(list, 0), legal = 0;
     for (int i = 0; i < n; i++) if (make_move(list[i])) { legal++; unmake_move(); }
@@ -611,7 +808,15 @@ static void *think(void *arg) {
         for (int k = 0; k < lines; k++) {
             for (int j = 0; j < k; j++) excluded[j] = res_move[j];
             n_excluded = k;
-            int score = search(-INF, INF, depth, 0, 1);
+            int a = -INF, b = INF, delta = 35, score;
+            if (k == 0 && depth >= 5) { a = res_score[0] - delta; b = res_score[0] + delta; }
+            for (;;) { /* aspiration window: retry wider when the score falls outside it */
+                score = search(a, b, depth, 0, 1);
+                if (stop_flag || (score > a && score < b)) break;
+                if (score <= a) a = a - delta < -INF ? -INF : a - delta;
+                else b = b + delta > INF ? INF : b + delta;
+                delta *= 2;
+            }
             if (stop_flag) break;
             res_move[k] = pv[0][0];
             res_score[k] = score;
@@ -767,12 +972,20 @@ static void cmd_setoption(const char *line) {
     if (!strncmp(name, "MultiPV", 7)) { opt_multipv = atoi(value); if (opt_multipv < 1) opt_multipv = 1; if (opt_multipv > MAXPV) opt_multipv = MAXPV; }
     else if (!strncmp(name, "UCI_LimitStrength", 17)) opt_limit = !strncmp(value, "true", 4);
     else if (!strncmp(name, "UCI_Elo", 7)) { opt_elo = atoi(value); if (opt_elo < 400) opt_elo = 400; if (opt_elo > 2200) opt_elo = 2200; }
+    else if (!strncmp(name, "OwnBook", 7)) opt_ownbook = !strncmp(value, "true", 4);
+    else if (!strncmp(name, "BookFile", 8)) {
+        snprintf(opt_bookfile, sizeof opt_bookfile, "%s", strcmp(value, "<empty>") ? value : "");
+        book_tried = 0;
+    }
     else if (!strncmp(name, "Hash", 4)) { opt_hash = atoi(value); if (opt_hash < 1) opt_hash = 1; if (opt_hash > 1024) opt_hash = 1024; tt_alloc(opt_hash); }
 }
 
 int main(void) {
     init_tables();
-    rng_state ^= (uint64_t)time(NULL) * 0x2545F4914F6CDD1DULL; /* seeded after Zobrist keys so hashes stay fixed */
+    struct timespec ts; /* seeded after the Zobrist keys so hashes stay fixed; ns + pid so engines started together differ */
+    clock_gettime(CLOCK_REALTIME, &ts);
+    rng_state ^= ((uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec + ((uint64_t)getpid() << 32)) * 0x2545F4914F6CDD1DULL;
+    for (int i = 0; i < 8; i++) rnd64();
     if (!rng_state) rng_state = 1;
     tt_alloc(opt_hash);
     set_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
@@ -785,6 +998,8 @@ int main(void) {
             printf("option name MultiPV type spin default 1 min 1 max %d\n", MAXPV);
             printf("option name UCI_LimitStrength type check default false\n");
             printf("option name UCI_Elo type spin default 1500 min 400 max 2200\n");
+            printf("option name OwnBook type check default true\n");
+            printf("option name BookFile type string default <empty>\n");
             printf("uciok\n");
         } else if (!strcmp(line, "isready")) printf("readyok\n");
         else if (!strncmp(line, "setoption", 9)) { stop_search(); cmd_setoption(line); }
@@ -793,6 +1008,7 @@ int main(void) {
         else if (!strncmp(line, "go perft", 8)) { stop_search(); cmd_perft(atoi(line + 8)); }
         else if (!strncmp(line, "go", 2)) { stop_search(); cmd_go(line); }
         else if (!strcmp(line, "stop")) stop_search();
+        else if (!strcmp(line, "book")) { stop_search(); book_pick(1); fflush(stdout); }
         else if (!strcmp(line, "legal")) { stop_search(); cmd_legal(); }
         else if (!strcmp(line, "d")) { stop_search(); cmd_display(); }
         else if (!strcmp(line, "quit")) { stop_search(); return 0; }

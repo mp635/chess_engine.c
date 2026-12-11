@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kestrel Chess
+Comment=Play and analyze chess with the Kestrel engine
+Exec=python3 @APPDIR@/gui.py
+Icon=@APPDIR@/pieces/wN.png
+Terminal=false
+Categories=Game;BoardGame;
