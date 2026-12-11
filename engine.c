@@ -733,6 +733,21 @@ static void cmd_position(const char *line) {
     }
 }
 
+/* For GUIs: "legal <in_check 0|1> <moves...>" */
+static void cmd_legal(void) {
+    int list[MAXMOVES], n = gen_moves(list, 0);
+    char buf[6];
+    printf("legal %d", in_check());
+    for (int i = 0; i < n; i++) {
+        if (!make_move(list[i])) continue;
+        unmake_move();
+        move_str(list[i], buf);
+        printf(" %s", buf);
+    }
+    printf("\n");
+    fflush(stdout);
+}
+
 static void cmd_display(void) {
     for (int r = 7; r >= 0; r--) {
         printf(" %d ", r + 1);
@@ -778,6 +793,7 @@ int main(void) {
         else if (!strncmp(line, "go perft", 8)) { stop_search(); cmd_perft(atoi(line + 8)); }
         else if (!strncmp(line, "go", 2)) { stop_search(); cmd_go(line); }
         else if (!strcmp(line, "stop")) stop_search();
+        else if (!strcmp(line, "legal")) { stop_search(); cmd_legal(); }
         else if (!strcmp(line, "d")) { stop_search(); cmd_display(); }
         else if (!strcmp(line, "quit")) { stop_search(); return 0; }
         fflush(stdout);
