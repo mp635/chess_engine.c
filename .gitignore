@@ -1,0 +1,5 @@
+kestrel
+__pycache__/
+kestrel.exe
+/build/
+/dist/

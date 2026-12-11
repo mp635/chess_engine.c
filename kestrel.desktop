@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Kestrel
+GenericName=Chess
+Comment=Play and analyse chess against the Kestrel engine
+Exec=kestrel-chess
+Icon=kestrel
+Terminal=false
+Categories=Game;BoardGame;
+Keywords=chess;board;engine;analysis;
+StartupWMClass=Kestrel
+StartupNotify=true
