@@ -1,4 +1,4 @@
-# Kestrel — a chess engine in C
+# A chess engine in C
 
 A small, dependency-free UCI chess engine (one C file). Built to run on a Raspberry Pi
 inside a self-moving chessboard.
