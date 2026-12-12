@@ -141,17 +141,17 @@ except ImportError as err:  # only when run from source: the packaged app bundle
           "  pip install --user --break-system-packages chess")
 
 # ---------------------------------------------------------------------------------------------- design system
-# One neutral graphite scale, one accent (the kestrel orange of the icon), semantic colours for move quality.
-BG, SURFACE, RAISED, HOVER, LINE = "#111316", "#181b1f", "#20242a", "#2a2f36", "#2c3138"
-TEXT, BRIGHT, MUTED, FAINT = "#c4c9cf", "#eef0f2", "#7d858e", "#4f565e"
-ACCENT, ACCENT_DIM = "#e07a3f", "#4a2f20"
+# Flat dark cards on a near-black ground, one cool accent, semantic colours for move quality. No gradients.
+BG, SURFACE, RAISED, HOVER, LINE = "#0d0f12", "#16191e", "#1f2329", "#292e35", "#252a31"
+TEXT, BRIGHT, MUTED, FAINT = "#c3c8cf", "#e9ecef", "#7a828c", "#4b525b"
+ACCENT, ACCENT_DIM, ON_ACCENT = "#7cb2ec", "#1e3247", "#0b1520"
 QUALITY = {"best": "#4aa3df", "good": "#7fb069", "inaccuracy": "#e2b340", "mistake": "#e8853a",
            "blunder": "#e5484d"}
 BOARDS = {"Slate": ((222, 227, 232), (139, 154, 171)), "Walnut": ((240, 217, 181), (181, 136, 99)),
           "Moss": ((232, 235, 214), (118, 146, 96))}
 PIECE_SETS = ("cburnett", "merida", "chessnut")
 LAST_MOVE = (246, 196, 72, 92)
-SELECTED = (224, 122, 63, 150)
+SELECTED = (124, 178, 236, 140)
 HINT = (18, 22, 26, 75)
 BRUSHES = {"green": (21, 120, 27, 204), "red": (190, 40, 40, 204), "blue": (24, 92, 170, 204),
            "orange": (224, 122, 63, 220)}
@@ -162,8 +162,8 @@ PANEL_MS = 120    # engine panel refreshes at most this often
 SANS, MONOF = {"win32": ("Segoe UI", "Consolas"), "darwin": ("Helvetica Neue", "Menlo")}.get(
     sys.platform, ("DejaVu Sans", "DejaVu Sans Mono"))
 F_BODY, F_SMALL, F_LABEL = (SANS, 10), (SANS, 9), (SANS, 9, "bold")
-F_HEAD, F_TITLE, F_EVAL = (SANS, 10, "bold"), (SANS, 13, "bold"), (SANS, 22, "bold")
-F_MONO, F_CLOCK, F_MOVES = (MONOF, 10), (MONOF, 15, "bold"), (SANS, 11)
+F_HEAD, F_TITLE, F_EVAL = (SANS, 10, "bold"), (SANS, 12, "bold"), (SANS, 16, "bold")
+F_MONO, F_CLOCK, F_MOVES = (MONOF, 10), (MONOF, 13, "bold"), (SANS, 10)
 TIME_CONTROLS = ("none", "1+0", "3+0", "3+2", "5+0", "5+3", "10+0", "10+5", "15+10", "30+0")
 MODES = (("analysis", "Analysis"), ("engine", "Play vs Kestrel"), ("human", "Two players"), ("match", "Engine match"))
 PIECE_VALUE = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
@@ -341,7 +341,7 @@ class Section:
 
     def __init__(self, app, parent, key, title, expand=False):
         self.app, self.key, self.expand = app, key, expand
-        self.frame = tk.Frame(parent, bg=SURFACE)
+        self.frame = tk.Frame(parent, bg=SURFACE, highlightthickness=1, highlightbackground=LINE, highlightcolor=LINE)
         self.head = tk.Frame(self.frame, bg=SURFACE, cursor="hand2")
         self.head.pack(fill="x")
         self.arrow = tk.Label(self.head, text="", bg=SURFACE, fg=MUTED, font=F_LABEL, width=2)
@@ -353,7 +353,6 @@ class Section:
         for w in (self.head, self.arrow, self.title):
             w.bind("<Button-1>", lambda e: self.toggle())
         self.body = tk.Frame(self.frame, bg=SURFACE)
-        tk.Frame(self.frame, bg=LINE, height=1).pack(side="bottom", fill="x")
         self.show(app.cfg["sections"].get(key, True))
 
     def show(self, open_):
@@ -445,9 +444,9 @@ class App:
     # ------------------------------------------------------------------------------------------ widgets
     def button(self, parent, text, cmd, kind="normal", **kw):
         bg = {"normal": RAISED, "accent": ACCENT, "ghost": SURFACE}[kind]
-        fg = {"normal": TEXT, "accent": "#1a1208", "ghost": MUTED}[kind]
-        opts = dict(bg=bg, fg=fg, activebackground=HOVER if kind != "accent" else "#ec8d55",
-                    activeforeground=BRIGHT if kind != "accent" else "#1a1208", relief="flat", bd=0,
+        fg = {"normal": TEXT, "accent": ON_ACCENT, "ghost": MUTED}[kind]
+        opts = dict(bg=bg, fg=fg, activebackground=HOVER if kind != "accent" else "#9cc6f2",
+                    activeforeground=BRIGHT if kind != "accent" else ON_ACCENT, relief="flat", bd=0,
                     highlightthickness=0, font=F_BODY, padx=10, pady=5, cursor="hand2")
         opts.update(kw)
         b = tk.Button(parent, text=text, command=cmd, **opts)
@@ -514,24 +513,29 @@ class App:
         self.cv.bind("<MouseWheel>", lambda e: self.step(-1 if e.delta > 0 else 1))
         self.img_id = self.cv.create_image(0, 0, anchor="nw")
 
-        self.side = side = tk.Frame(r, bg=SURFACE, width=390)
+        self.side = side = tk.Frame(r, bg=BG, width=390)
         side.grid(row=1, column=2, sticky="ns", padx=16, pady=(6, 16))
         side.pack_propagate(False)
         r.bind("<Configure>", self.on_root_resize)
 
         # status + game controls at the bottom
-        foot = tk.Frame(side, bg=SURFACE)
-        foot.pack(side="bottom", fill="x", padx=10, pady=(4, 10))
+        foot = tk.Frame(side, bg=SURFACE, highlightthickness=1, highlightbackground=LINE, highlightcolor=LINE)
+        foot.pack(side="bottom", fill="x")
         nav = tk.Frame(foot, bg=SURFACE)
-        nav.pack(fill="x")
+        nav.pack(fill="x", padx=10, pady=(10, 0))
         for text, cmd, tip in (("⏮", self.go_start, "Start (Home)"), ("◀", lambda: self.step(-1), "Back (←)"),
                                ("▶", lambda: self.step(1), "Forward (→)"), ("⏭", self.go_end, "End (End)"),
                                ("⇅", self.toggle_flip, "Flip board (F)")):
             self.button(nav, text, cmd).pack(side="left", expand=True, fill="x", padx=1)
-        self.status = self.label(foot, font=F_HEAD, fg=BRIGHT, anchor="w")
-        self.status.pack(fill="x", pady=(8, 0))
+        row = tk.Frame(foot, bg=SURFACE)
+        row.pack(fill="x", padx=10, pady=(8, 0))
+        self.status = self.label(row, font=F_HEAD, fg=BRIGHT, anchor="w")
+        self.status.pack(side="left", fill="x", expand=True)
+        # shown when a game in a play mode has ended: same game, same moves, now with the engine on
+        self.analyse_btn = self.button(foot, "Analyse this game", self.analyse_game, kind="accent", padx=10, pady=2,
+                                       font=F_SMALL)
         self.substatus = self.label(foot, font=F_SMALL, fg=MUTED, anchor="w", justify="left", wraplength=360)
-        self.substatus.pack(fill="x")
+        self.substatus.pack(fill="x", padx=10, pady=(0, 10))
 
         # engine section
         self.sec_engine = Section(self, side, "engine", "Engine")
@@ -570,11 +574,12 @@ class App:
 
         # graph
         self.sec_graph = Section(self, side, "graph", "Evaluation graph")
-        self.graph = tk.Canvas(self.sec_graph.body, height=84, bg=RAISED, highlightthickness=0, cursor="hand2")
+        self.graph = tk.Canvas(self.sec_graph.body, height=64, bg=RAISED, highlightthickness=0, cursor="hand2")
         self.graph.pack(fill="x", padx=12, pady=(0, 4))
         self.graph.bind("<Button-1>", self.on_graph_click)
+        self.graph.bind("<B1-Motion>", self.on_graph_click)
         self.graph.bind("<Motion>", self.on_graph_hover)
-        self.graph.bind("<Leave>", lambda e: self.graph_tip.config(text=""))
+        self.graph.bind("<Leave>", lambda e: (self.graph_tip.config(text=""), self.graph.delete("hover")))
         self.graph.bind("<Configure>", lambda e: self.draw_graph())
         row = tk.Frame(self.sec_graph.body, bg=SURFACE)
         row.pack(fill="x", padx=12, pady=(0, 8))
@@ -601,7 +606,7 @@ class App:
                                       wraplength=360)
         self.opening_lbl.pack(fill="x", padx=12, pady=(0, 4))
         self.movelist = tk.Text(self.sec_moves.body, bg=SURFACE, fg=TEXT, font=F_MOVES, bd=0, highlightthickness=0,
-                                cursor="arrow", wrap="word", padx=12, pady=4, height=6, spacing1=2, spacing3=2)
+                                cursor="arrow", wrap="word", padx=12, pady=4, height=4, spacing1=2, spacing3=2)
         self.movelist.pack(fill="both", expand=True)
         self.movelist.tag_config("num", foreground=MUTED)
         self.movelist.tag_config("var", foreground=MUTED, lmargin1=24, lmargin2=24, font=(SANS, 10))
@@ -613,7 +618,7 @@ class App:
         self.movelist.config(state="disabled")
         for s in (self.sec_moves, self.sec_engine, self.sec_graph, self.sec_review):
             s.frame.pack(side="bottom" if s.expand else "top", fill="both" if s.expand else "x",
-                         expand=s.expand and s.open)
+                         expand=s.expand and s.open, pady=(0, 8))
 
         # keyboard
         keys = {"<Left>": lambda e: self.step(-1), "<Right>": lambda e: self.step(1), "<Home>": lambda e: self.go_start(),
@@ -671,6 +676,11 @@ class App:
         else:
             self.setup_dialog(mode)
 
+    def analyse_game(self):
+        self.set_mode("analysis")
+        self.ana_on.set(True)
+        self.go_end()
+
     def set_mode(self, mode):
         self.mode, self.cfg["mode"] = mode, mode
         self.paused = False
@@ -682,7 +692,7 @@ class App:
     def update_mode_ui(self):
         for val, b in self.mode_btns.items():
             on = val == self.mode
-            b.config(bg=ACCENT_DIM if on else RAISED, fg=BRIGHT if on else TEXT)
+            b.config(bg=ACCENT_DIM if on else RAISED, fg=ACCENT if on else TEXT)
         self.ana_chk.config(state="normal" if self.mode == "analysis" else "disabled")
         for pos in ("top", "bottom"):
             c = self.strips[pos]["clock"]
@@ -1123,6 +1133,11 @@ class App:
             self.bar_target = expected_score(best["kind"], best["val"]) * 100
         self.draw_bar()
         self.status.config(text=self.state_text())
+        if (self.mode != "analysis" and bool(over)) != bool(self.analyse_btn.winfo_manager()):
+            if self.mode != "analysis" and over:
+                self.analyse_btn.pack(fill="x", padx=10, pady=(6, 0), before=self.substatus)
+            else:
+                self.analyse_btn.pack_forget()
 
     def book_text(self):
         if self.book is None:
@@ -1316,7 +1331,7 @@ class App:
         g.create_line(0, h / 2, w, h / 2, fill=LINE)
         known = sum(p is not None for p in pts)
         if n < 2 or known < 2:
-            g.create_text(w / 2, h / 2, text="Analyse positions or review the game to draw the graph",
+            g.create_text(w / 2, h / 2, text="No evaluations yet — analyse or review the game",
                           fill=FAINT, font=F_SMALL)
             return
         xs = [i * (w - 1) / (n - 1) for i in range(n)]
@@ -1337,7 +1352,7 @@ class App:
         if self.node in nodes:
             x = xs[nodes.index(self.node)]
             g.create_line(x, 0, x, h, fill=ACCENT)
-        self._graph_nodes = (nodes, xs)
+        self._graph_nodes, self._graph_pts = (nodes, xs), pts
 
     def _graph_area(self, seg, h):
         if len(seg) == 1:
@@ -1354,14 +1369,21 @@ class App:
 
     def on_graph_click(self, e):
         i = self.graph_index(e.x)
-        if i is not None:
-            self.go_node(self._graph_nodes[0][i])
+        if i is not None and self._graph_nodes[0][i] is not self.node:
+            self.go_node(self._graph_nodes[0][i], animate=False)
+        self.on_graph_hover(e)
 
     def on_graph_hover(self, e):
         i = self.graph_index(e.x)
         if i is None:
             return
         node = self._graph_nodes[0][i]
+        g, x, h = self.graph, self._graph_nodes[1][i], int(self.graph.cget("height"))
+        g.delete("hover")
+        g.create_line(x, 0, x, h, fill=MUTED, dash=(2, 2), tags="hover")
+        p = self._graph_pts[i]
+        if p is not None:
+            g.create_oval(x - 3, h - p * h - 3, x + 3, h - p * h + 3, fill=BRIGHT, outline=BG, tags="hover")
         ev = self.evals.get(node.board().epd())
         if node is self.game:
             txt = "Start"

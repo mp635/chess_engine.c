@@ -1,7 +1,7 @@
 # A chess engine in C
 
-**Kestrel** is a chess engine written from scratch in C, with a desktop app to play against it or
-analyze games — eval bar, best-move arrows, top engine lines and the Lichess opening database built in.
+**Kestrel** is a chess engine written from scratch in C, with a desktop app for playing against it,
+analysing games and reviewing them move by move. It runs offline on Linux, Windows and macOS.
 
 ![Kestrel reviewing the Opera Game](screenshot.png)
 
@@ -13,10 +13,12 @@ analyze games — eval bar, best-move arrows, top engine lines and the Lichess o
 - **Clocks** with increment (1+0 up to 30+0) — or play without one
 - **Engine panel** from the engine's real output: eval, depth/seldepth, nodes, speed, time, hash usage,
   1–5 candidate lines (click one to play it), opening-book moves with their weights
-- **Evaluation graph** of the game — click it to jump to a move
+- **Evaluation graph** of the game: hover to read any move's eval, click or drag along it to move through the game
 - **Game review**: labels every move best / good / inaccuracy / mistake / blunder from the drop in
   expected score, lists the critical moments with the engine's preferred move
   ([method](docs/REVIEW.md)). No made-up accuracy percentage
+- **Analyse this game**: when a game against Kestrel (or between two players) ends, one click opens the same
+  game in Analysis with the engine on. Every game is also saved and reopens in Analysis from *Games*
 - **Variations**: play a different move anywhere to start a side line; the game is kept. Right-click a move to
   promote it, make it the main line or delete it. PGN export keeps the variations
 - Drag or click to move, legal-move hints, graphical promotion picker, optional animations that never delay play
@@ -92,6 +94,23 @@ go movetime 2000
 
 Extra commands: `d` shows the board, `legal` lists legal moves, `book` lists book moves, `go perft N` counts positions.
 
+## Strength
+
+Measured, not estimated. Kestrel 1.1.0 against Stockfish 19 limited with `UCI_Elo`, 200 games per
+opponent, 8 s + 0.08 s per game, balanced openings played with both colours:
+
+| Opponent | Kestrel's score | Elo difference (95%) |
+|---|---|---|
+| Stockfish `UCI_Elo` 2300 | 80.8% | +249 ± 62 |
+| Stockfish `UCI_Elo` 2700 | 41.0% | −63 ± 43 |
+
+That puts Kestrel at roughly **2610 ± 35 on Stockfish's `UCI_Elo` scale** at this time control. This is an
+engine-vs-engine number: it is not a FIDE, lichess or CCRL rating. The in-app levels 400–2200 are still
+estimates and are labelled as such.
+
+Engine changes are kept only if they win an SPRT match against the previous version
+([benchmarks/sprt.sh](benchmarks/sprt.sh)); results are logged in [docs/ENGINE_LOG.md](docs/ENGINE_LOG.md).
+
 ## Tests
 
 ```bash
@@ -99,6 +118,8 @@ make test
 ```
 
 Runs the move-generator checks (perft), a mate-finding check, and the opening-book tests.
+`python gui.py --selftest` starts the app, analyses, imports a PGN with a variation, reviews it, and fails on
+any UI error or a UI pause over 250 ms.
 
 ## Project layout
 
@@ -107,7 +128,9 @@ Runs the move-generator checks (perft), a mate-finding check, and the opening-bo
 | `engine.c` | The engine |
 | `gui.py` | The desktop app |
 | `book/` | Opening book: Lichess source data, build script, book file, tests |
-| `pieces/` | Piece images |
+| `pieces/` | Piece sets (SVG sources, rendered PNGs, licences) and the render script |
+| `docs/` | How game review works, engine change log with test results |
+| `benchmarks/` | SPRT match script |
 | `assets/` | App icon (SVG source and exported sizes) |
 | `packaging/` | Standalone app builds: PyInstaller spec, Windows installer, Arch PKGBUILD |
 | `.github/workflows/` | CI: builds, installs and tests the app on Linux, Windows and macOS; publishes releases |
@@ -115,14 +138,17 @@ Runs the move-generator checks (perft), a mate-finding check, and the opening-bo
 
 ## Roadmap
 
-- Calibrate the Elo levels against rated opponents (they are estimates today)
-- Tune the evaluation on real game data
+- Search: SEE-based move ordering, transposition-table replacement, time management (each SPRT-tested)
+- Tune the evaluation on real game data (Texel tuning)
+- Syzygy endgame tablebases
+- Calibrate the in-app levels against rated opponents (they are estimates today)
 - Run on a Raspberry Pi inside a self-moving chessboard
 
 ## Credits
 
 - Opening data: [Lichess opening database](https://github.com/lichess-org/chess-openings) (CC0)
-- Piece images: "cburnett" set by Colin M.L. Burnett, GPLv2+ (see `pieces/LICENSE`)
+- Piece sets: cburnett (Colin M.L. Burnett, GPLv2+), merida (Armando Hernandez Marroquin, GPLv2+),
+  chessnut (Alexis Luengas, Apache 2.0) — via lichess-org/lila; licences in each `pieces/*/LICENSE`
 - Evaluation tables: PeSTO by Ronald Friederich
 - Full list, including bundled libraries: [CREDITS.txt](CREDITS.txt)
 
