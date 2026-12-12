@@ -161,7 +161,7 @@ ANIM_MS = 180     # piece slide duration
 PANEL_MS = 120    # engine panel refreshes at most this often
 SANS, MONOF = {"win32": ("Segoe UI", "Consolas"), "darwin": ("Helvetica Neue", "Menlo")}.get(
     sys.platform, ("DejaVu Sans", "DejaVu Sans Mono"))
-F_BODY, F_SMALL, F_LABEL = (SANS, 10), (SANS, 9), (SANS, 9, "bold")
+F_BODY, F_SMALL, F_LABEL = (SANS, 10), (SANS, 10), (SANS, 10, "bold")  # 9 pt crashes Tk with libXft<2.3.5 + colour emoji font
 F_HEAD, F_TITLE, F_EVAL = (SANS, 10, "bold"), (SANS, 12, "bold"), (SANS, 16, "bold")
 F_MONO, F_CLOCK, F_MOVES = (MONOF, 10), (MONOF, 13, "bold"), (SANS, 10)
 TIME_CONTROLS = ("none", "1+0", "3+0", "3+2", "5+0", "5+3", "10+0", "10+5", "15+10", "30+0")
@@ -592,7 +592,7 @@ class App:
         self.sec_review = Section(self, side, "review", "Game review")
         self.review_txt = tk.Text(self.sec_review.body, bg=SURFACE, fg=TEXT, font=F_SMALL, bd=0, highlightthickness=0,
                                   wrap="word", height=7, padx=12, pady=2, cursor="arrow",
-                                  tabs=("62p", "right", "106p", "right", "154p", "right", "202p", "right"))
+                                  tabs=("56p", "right", "106p", "right", "162p", "right", "214p", "right"))
         self.review_txt.pack(fill="x")
         for name, color in QUALITY.items():
             self.review_txt.tag_config(name, foreground=color)
