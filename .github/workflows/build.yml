@@ -41,6 +41,7 @@ jobs:
             ls -la squashfs-root squashfs-root/usr/lib/kestrel | head -30
             xvfb-run -a squashfs-root/AppRun --selftest; echo "extracted run exit $?"
             tail -50 ~/.local/state/kestrel/kestrel.log
+            PYTHONFAULTHANDLER=1 xvfb-run -a python gui.py --selftest; echo "source run exit $?"
             echo "::endgroup::"
           fi
           exit $rc
