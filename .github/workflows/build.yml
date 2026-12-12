@@ -44,7 +44,9 @@ jobs:
             PYTHONFAULTHANDLER=1 xvfb-run -a python gui.py --selftest; echo "source run exit $?"
             fc-match "DejaVu Sans:size=9"; fc-list | wc -l
             sudo apt-get install -y -qq gdb > /dev/null
-            xvfb-run -a gdb -q -batch -ex run -ex bt --args python gui.py --selftest 2>&1 | tail -40
+            xvfb-run -a gdb -q -batch -ex run -ex "bt 8" --args python gui.py --selftest 2>&1 | grep "^#"
+            sudo apt-get remove -y -qq fonts-noto-color-emoji > /dev/null
+            xvfb-run -a python gui.py --selftest > /dev/null; echo "without emoji font exit $?"
             echo "::endgroup::"
           fi
           exit $rc
