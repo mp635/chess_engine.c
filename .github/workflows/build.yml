@@ -42,6 +42,9 @@ jobs:
             xvfb-run -a squashfs-root/AppRun --selftest; echo "extracted run exit $?"
             tail -50 ~/.local/state/kestrel/kestrel.log
             PYTHONFAULTHANDLER=1 xvfb-run -a python gui.py --selftest; echo "source run exit $?"
+            fc-match "DejaVu Sans:size=9"; fc-list | wc -l
+            sudo apt-get install -y -qq gdb > /dev/null
+            xvfb-run -a gdb -q -batch -ex run -ex bt --args python gui.py --selftest 2>&1 | tail -40
             echo "::endgroup::"
           fi
           exit $rc
