@@ -30,7 +30,20 @@ jobs:
       - name: Build AppImage and tarball
         run: python packaging/build.py
       - name: Self-test the AppImage
-        run: APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a ./dist/Kestrel-*.AppImage --selftest
+        run: |
+          set +e
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a ./dist/Kestrel-*.AppImage --selftest
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            echo "::group::diagnostics (exit $rc)"
+            ls -la dist /tmp | head -40
+            ./dist/Kestrel-*.AppImage --appimage-extract > /dev/null; echo "extract exit $?"
+            ls -la squashfs-root squashfs-root/usr/lib/kestrel | head -30
+            xvfb-run -a squashfs-root/AppRun --selftest; echo "extracted run exit $?"
+            tail -50 ~/.local/state/kestrel/kestrel.log
+            echo "::endgroup::"
+          fi
+          exit $rc
       - uses: actions/upload-artifact@v4
         with:
           name: linux
